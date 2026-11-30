@@ -3682,7 +3682,8 @@ async def stats(interaction: discord.Interaction):
     r_emoji = RANK_EMOJIS.get(rank_actuel, "💀")
     ranks_display = format_all_ranks_display(hours_7d)
     next_thresh, next_rank = get_next_rank(hours_7d)
-    prime_val = get_berrys(uid)
+    prime_val = calculate_prime(s_tot / 3600, m_tot)   # prime = activité totale (ne baisse jamais)
+    solde_val = get_berrys(uid)                         # Berrys dépensables (boutique, paris…)
 
     # Indicateur EN VOCAL dans la description (plus petit que le titre)
     live_line = "\u3000🎙️ *- en vocal actuellement*\n" if jt else ""
@@ -3707,7 +3708,8 @@ async def stats(interaction: discord.Interaction):
             f"{live_line}"
             f"{rank_section}\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 **Prime** : **{format_prime(prime_val)}**\n\n"
+            f"💰 **Prime** : **{format_prime(prime_val)}**\n"
+            f"💳 Solde : `{format_prime(solde_val)}`\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎙️ **TEMPS VOCAL**\n"
             f"**Aujourd'hui** : `{format_duration(s1d)}`\n"
@@ -3791,7 +3793,12 @@ async def top(interaction: discord.Interaction, periode: app_commands.Choice[str
             else:
                 sec  = seconds_in_period(sessions, days, join_time=ujt, _now=_now)
                 msgs = messages_in_period(messages, days, _now=_now)
-            prime_val = get_berrys(uid)
+            if all_time:
+                tot_sec, tot_msgs = sec, msgs
+            else:
+                tot_sec  = total_seconds(sessions, join_time=ujt, extra=udata.get("extra_seconds", 0), _now=_now)
+                tot_msgs = total_messages(messages, udata.get("extra_messages", 0))
+            prime_val = calculate_prime(tot_sec / 3600, tot_msgs)   # prime cumulative, quelle que soit la période
             vocal_list.append((uid, member.display_name, sec))
             msg_list.append((uid, member.display_name, msgs))
             prime_list.append((uid, member.display_name, prime_val))
@@ -4062,7 +4069,8 @@ async def tout(interaction: discord.Interaction):
     s_tot / 3600
     rank_actuel = get_rank_for_hours(hours_7d) or "Aucun"
     r_emoji = RANK_EMOJIS.get(rank_actuel, "💀")
-    prime_val = get_berrys(uid)
+    prime_val = calculate_prime(s_tot / 3600, m_tot)   # prime = activité totale (ne baisse jamais)
+    solde_val = get_berrys(uid)                         # Berrys dépensables (boutique, paris…)
     next_thresh, next_rank = get_next_rank(hours_7d)
     live_indicator = "  　🎙️ *EN VOCAL*" if jt else ""
 
@@ -4105,7 +4113,7 @@ async def tout(interaction: discord.Interaction):
     )
     embed1.add_field(
         name="💰 Prime",
-        value=f"**{format_prime(prime_val)}**",
+        value=f"**{format_prime(prime_val)}**\n💳 Solde : `{format_prime(solde_val)}`",
         inline=True
     )
 
@@ -4205,7 +4213,8 @@ async def chercher(interaction: discord.Interaction, membre: discord.Member):
     rank_actuel = get_rank_for_hours(hours_7d) or "Aucun"
     r_emoji = RANK_EMOJIS.get(rank_actuel, "💀")
     ranks_display = format_all_ranks_display(hours_7d)
-    prime_val = get_berrys(uid)
+    prime_val = calculate_prime(s_tot / 3600, m_tot)   # prime = activité totale (ne baisse jamais)
+    solde_val = get_berrys(uid)                         # Berrys dépensables (boutique, paris…)
     next_thresh, next_rank = get_next_rank(hours_7d)
 
     # Même habillage que /stats : un seul bloc description, sections ━━━, valeurs en backticks.
@@ -4233,7 +4242,8 @@ async def chercher(interaction: discord.Interaction, membre: discord.Member):
             f"{live_line}"
             f"{rank_section}\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 **Prime** : **{format_prime(prime_val)}**\n\n"
+            f"💰 **Prime** : **{format_prime(prime_val)}**\n"
+            f"💳 Solde : `{format_prime(solde_val)}`\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎙️ **TEMPS VOCAL**\n"
             f"**Aujourd'hui** : `{format_duration(s1d)}`\n"
