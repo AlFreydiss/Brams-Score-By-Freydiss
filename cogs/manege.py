@@ -39,6 +39,7 @@ GUARD_MEMBER_IDS = {
     994546252995907754,   # Hakuji
     1079054995917381672,  # Brams
     1495896013037113366,  # Amel (accès perso au salon)
+    999607813334638692,   # Berat (accès perso au salon)
 }
 GUARD_MEMBER_ROLES = {1502420669244248156}  # Division 0
 
