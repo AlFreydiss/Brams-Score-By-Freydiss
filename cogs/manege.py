@@ -57,6 +57,7 @@ ARRIVAL_SOUND = os.path.join(_SOUNDS_DIR, "central46_clochard.mp3")
 _ADMIS_PATH = os.path.join(os.path.dirname(_SOUNDS_DIR), "central46_admis.json")
 CAMP_CHANNEL_ID = 1554871712137347164  # le bot reste connecté ici en permanence (farm vocal)
 CAMP_CHECK_S = 60  # vérifie qu'il y est toujours (il en sort pour jouer un son ailleurs, puis y revient)
+GREET_COOLDOWN_S = 120  # « Salam aleykoum <pseudo> » au plus une fois toutes les 2 min par membre
 GUARD_SWEEP_S = 30  # ronde : sort toute personne présente sans autorisation (rattrape les arrivées ratées)
 _BLAZE_SOUNDS  = [os.path.join(_SOUNDS_DIR, f"central46_blaze_{i}.mp3") for i in range(1, 5)]
 _HAKUJI_SOUNDS = [os.path.join(_SOUNDS_DIR, f"central46_hakuji_{i}.mp3") for i in range(1, 4)]
@@ -121,6 +122,7 @@ class ManegeCog(commands.Cog):
         self._last_mover: dict[int, tuple[int, float]] = {}  # salon -> (auteur, instant)
         self._audit_lock = asyncio.Lock()
         self._sound_cd: dict[int, float] = {}  # salon -> instant du dernier son joué
+        self._greet_cd: dict[int, float] = {}  # membre -> dernière salutation (pas de spam s'il se reconnecte)
         self._last_sound: dict[int, str] = {}
         self._admitted: dict[int, set[int]] = self._load_admitted()  # salon gardé -> membres admis
         self._deciding: set[int] = set()  # membres dont l'arrivée est en cours d'examen (la ronde attend)
@@ -342,7 +344,31 @@ class ManegeCog(commands.Cog):
         last = self._sound_cd.get(channel_id)
         return last is not None and asyncio.get_running_loop().time() - last < ARRIVAL_SOUND_COOLDOWN_S
 
+    async def _greet(self, member: discord.Member, channel: discord.VoiceChannel) -> None:
+        """Le bot dit « Salam aleykoum <pseudo> » à chaque arrivée dans Central 46 (après le son d'arrivée s'il y en a un)."""
+        loop = asyncio.get_running_loop()
+        if loop.time() - self._greet_cd.get(member.id, -1e9) < GREET_COOLDOWN_S:
+            return
+        assistant = self.bot.get_cog("AssistantVocal")
+        if assistant is None or assistant.busy_elsewhere(channel):
+            return
+        vc = channel.guild.voice_client
+        if not vc or not vc.is_connected() or vc.channel != channel:
+            return  # le bot n'est pas dans Central 46 : pas de salutation
+        self._greet_cd[member.id] = loop.time()
+        await asyncio.sleep(1.0)  # laisse partir le son d'arrivée d'abord (la file joue dans l'ordre)
+        if member not in channel.members:
+            return
+        from cogs.assistant_vocal import _clean_name
+        pseudo = _clean_name(member.display_name) or _clean_name(member.name) or "toi"
+        try:
+            await assistant._speak(f"Salam aleykoum {pseudo} !")
+            print(f"[CENTRAL46] salam pour {member}")
+        except Exception as e:
+            print(f"[CENTRAL46] salutation impossible pour {member} : {type(e).__name__}: {e}")
+
     def _arrival_sound(self, member: discord.Member, channel: discord.VoiceChannel) -> None:
+        asyncio.create_task(self._greet(member, channel))
         if member.id in ARRIVAL_SOUND_EXEMPT:
             return
         if self._sound_on_cooldown(channel.id):
