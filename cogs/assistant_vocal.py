@@ -38,6 +38,9 @@ try:
 except ImportError:
     audioop = None
 
+# Un bot n'entend que le salon où il est : il suit donc automatiquement Freydiss (2 comptes) dans le
+# salon vocal où il va, pour être toujours à portée de voix. /suis_moi fait pareil pour quelqu'un d'autre.
+AUTO_FOLLOW_IDS = {1094070545248694342, 1529571471205072936}
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
@@ -528,9 +531,11 @@ class AssistantVocal(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Mode « suis-moi » : le bot change de salon en même temps que la personne suivie."""
-        if not self._follow or (member.guild.id, member.id) != self._follow:
+        suivi = self._follow == (member.guild.id, member.id)
+        auto = member.id in AUTO_FOLLOW_IDS and self._follow is None
+        if not (suivi or auto):
             return
-        if after.channel and after.channel != before.channel:
+        if after.channel and after.channel != before.channel and after.channel != member.guild.afk_channel:
             try:
                 await self._go_to(after.channel)
             except Exception as e:
