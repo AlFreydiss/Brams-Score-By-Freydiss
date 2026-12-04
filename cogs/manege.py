@@ -162,8 +162,13 @@ class ManegeCog(commands.Cog):
                             print(f"[CAMP] connecté dans {ch.name}")
                         elif vc.channel != ch and not any(not m.bot for m in vc.channel.members):
                             # déplacé ailleurs par quelqu'un : il y reste tant qu'il n'est pas seul
-                            await vc.move_to(ch)
-                            print(f"[CAMP] seul dans {vc.channel.name}, retour dans {ch.name}")
+                            seul_dans = vc.channel.name
+                            assistant = self.bot.get_cog("AssistantVocal")
+                            if assistant is not None:
+                                await assistant._go_to(ch)  # reconnexion directe (move_to bloquait avec l'écoute)
+                            else:
+                                await vc.move_to(ch)
+                            print(f"[CAMP] seul dans {seul_dans}, retour dans {ch.name}")
             except Exception as e:
                 print(f"[CAMP] connexion impossible : {type(e).__name__}: {e}")
             await asyncio.sleep(CAMP_CHECK_S)
