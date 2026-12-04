@@ -9,6 +9,8 @@ déchiffrement de transport, avant le décodage opus.
 import array
 import asyncio
 import collections
+import difflib
+import unicodedata
 import io
 import json
 import os
@@ -44,7 +46,8 @@ AUTO_FOLLOW_IDS = {1094070545248694342, 1529571471205072936}
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
-END_SILENCE_S = 1.0      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+END_SILENCE_S = 0.8      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+FISH_KEEPWARM_S = 45     # tant que quelqu'un est avec le bot, la voix fish.audio est gardée « chaude » (0,4 s au lieu de 4-6 s)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
 # Durée de VOIX (pas de silence) minimale pour envoyer une phrase à la transcription : les « ouais », « mdr »
@@ -160,7 +163,11 @@ class _Mixer(discord.AudioSource):
                 self.music.cleanup()
             self.music, self.music_title = None, ""
 
-    def cleanup(self) -> None:  # appelé quand la lecture s'arrête (déconnexion) : on vide tout
+    def cleanup(self) -> None:
+        """Appelé par discord.py à CHAQUE arrêt de lecture (même quand il n'y a juste plus rien à jouer) : on ne
+        vide rien ici, sinon une phrase ajoutée au même moment serait perdue. Voir reset()."""
+
+    def reset(self) -> None:  # nouvelle connexion : on jette ce qui restait en file
         with self.lock:
             for src in [self.music, *self.speech]:
                 if src:
@@ -222,6 +229,33 @@ if voice_recv is not None:
             pass
 
 
+def _norm_word(w: str) -> str:
+    w = unicodedata.normalize("NFKD", w.lower())
+    return "".join(c for c in w if c.isalnum())
+
+
+def _sim(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _wake(text: str):
+    """Renvoie la demande (texte après « Brams Score ») si la phrase commence par le mot-clé, sinon None.
+    Tolère les erreurs de transcription : « Brams » ≈ (Bram, Brahms, Brems…) suivi de « Score » ≈ (Scor, core…),
+    ou un seul mot ≈ « Bramscore », dans les 3 premiers mots (« hey », « euh »… avant)."""
+    m = WAKE.match(text)
+    if m:
+        return text[m.end():].strip()
+    words = list(re.finditer(r"\S+", text))[:5]
+    norm = [_norm_word(w.group()) for w in words]
+    for i in range(min(3, len(words))):
+        one = norm[i]
+        if one and (_sim(one, "bramsscore") >= 0.85 or _sim(one, "bramscore") >= 0.85):
+            return text[words[i].end():].lstrip(" ,.!?:;-").strip()
+        if i + 1 < len(words) and _sim(one, "brams") >= 0.75 and _sim(norm[i + 1], "score") >= 0.75:
+            return text[words[i + 1].end():].lstrip(" ,.!?:;-").strip()
+    return None
+
+
 class _SttBusy(Exception):
     """Les deux modèles de transcription sont saturés (quota par minute de Groq)."""
 
@@ -250,7 +284,8 @@ class AssistantVocal(commands.Cog):
     async def cog_load(self) -> None:
         if voice_recv is None:
             return
-        self._tasks = [asyncio.create_task(self._watch_loop()), asyncio.create_task(self._flush_loop())]
+        self._tasks = [asyncio.create_task(self._watch_loop()), asyncio.create_task(self._flush_loop()),
+                       asyncio.create_task(self._keepwarm_loop())]
 
     async def cog_unload(self) -> None:
         for t in self._tasks:
@@ -296,6 +331,7 @@ class AssistantVocal(commands.Cog):
                         and not vc.is_listening()):
                     vc.listen(_Sink(self))
                     self._install_dave(vc)
+                    self._mixer.reset()
                     print(f"[VOIX] écoute de {vc.channel.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
                     # (re)connexion : on rejoint tout de suite la personne suivie si elle est déjà en vocal ailleurs
                     target = self._follow_target(ch.guild)
@@ -398,11 +434,25 @@ class AssistantVocal(commands.Cog):
         except Exception:
             return False  # PC éteint ou tunnel coupé : voix de secours
 
-    async def _fish_warmup(self) -> None:
+    async def _keepwarm_loop(self) -> None:
+        """Toutes les 45 s, tant qu'au moins une personne est dans le salon du bot : mini-requête fish.audio
+        (« Ok. », 3 caractères ≈ 0,00005 $) pour que la voix réponde en 0,4 s au lieu de 4-6 s."""
+        await self.bot.wait_until_ready()
+        while True:
+            await asyncio.sleep(10)
+            try:
+                ch = self.bot.get_channel(CHANNEL_ID)
+                vc = ch.guild.voice_client if ch else None
+                if vc and vc.is_connected() and any(not m.bot for m in vc.channel.members):
+                    await self._fish_warmup(min_gap=FISH_KEEPWARM_S)
+            except Exception:
+                pass
+
+    async def _fish_warmup(self, min_gap: float = 30) -> None:
         """Après une pause, fish.audio met ~3 s à recharger la voix (contre ~0,4 s à chaud). Dès qu'on entend
         « Brams », une mini-requête (3 caractères, coût négligeable) la réveille pendant que l'IA réfléchit."""
         key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
-        if not key or not voice or time.monotonic() - self._fish_last < 90:
+        if not key or not voice or time.monotonic() - self._fish_last < min_gap:
             return
         self._fish_last = time.monotonic()
         try:
@@ -726,12 +776,19 @@ class AssistantVocal(commands.Cog):
         try:
             with self._mixer.lock:
                 self._mixer.speech.append(src)
-            if not self._ensure_playing(vc):
-                return
-            for _ in range(240):  # attend la fin de la phrase (60 s max) avant d'effacer le fichier
-                if src not in self._mixer.speech:
+            end = time.monotonic() + 60
+            while src in self._mixer.speech and time.monotonic() < end:
+                if not vc.is_connected():
                     break
-                await asyncio.sleep(0.25)
+                if not vc.is_playing():  # lecture arrêtée entre-temps (ou son d'arrivée fini) : on relance
+                    try:
+                        vc.play(self._mixer)
+                    except discord.ClientException:
+                        pass
+                await asyncio.sleep(0.1)
+            with self._mixer.lock:  # pas jouée (déconnexion…) : on la retire
+                if src in self._mixer.speech:
+                    self._mixer.speech.remove(src)
         finally:
             close()
             if path:
@@ -755,9 +812,10 @@ class AssistantVocal(commands.Cog):
                 print(f"[VOIX] transcription impossible : {type(e).__name__}: {str(e)[:160]}")
                 return
             t_stt = time.monotonic() - t0
-            m = WAKE.match(text)
+            q = _wake(text)
+            m = q is not None
             if m:
-                question = text[m.end():].strip()
+                question = q
             elif time.monotonic() < self._followup.get(user.id, 0):
                 question = text.strip()  # suite de la conversation, sans « Brams »
                 if len(question) < 3 or question.lower().strip(" .!?") in {h.strip(" .!?") for h in _HALLUCINATIONS}:
