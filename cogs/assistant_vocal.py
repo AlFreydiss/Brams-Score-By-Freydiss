@@ -248,7 +248,11 @@ class AssistantVocal(commands.Cog):
                 return
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-8:],
                     {"role": "user", "content": f"{name} te dit : {question}"}]
-            answer = (await ai.complete(msgs, max_tokens=200, temperature=0.7, deadline=20)).strip()
+            # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
+            answer = (await ai.complete(msgs, max_tokens=600, temperature=0.7, deadline=30,
+                                        attempt_timeout=8, prefer="groq")).strip()
+            if not answer:
+                answer = "J'ai pas de réponse là, redemande-moi."
             answer = re.sub(r"[*_`#>]", "", answer)[:600]
             self._history += [{"role": "user", "content": f"{name} te dit : {question}"},
                               {"role": "assistant", "content": answer}]
@@ -257,6 +261,10 @@ class AssistantVocal(commands.Cog):
             await self._speak(answer)
         except Exception as e:
             print(f"[VOIX] demande de {user} en échec : {type(e).__name__}: {e}")
+            try:
+                await self._speak("Désolé, j'ai bugué, redemande-moi.")
+            except Exception:
+                pass
         finally:
             self._busy.discard(user.id)
 
