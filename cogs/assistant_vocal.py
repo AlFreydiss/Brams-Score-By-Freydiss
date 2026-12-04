@@ -46,7 +46,7 @@ AUTO_FOLLOW_IDS = {1094070545248694342, 1529571471205072936}
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
-END_SILENCE_S = 0.8      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+END_SILENCE_S = 0.6      # fin de phrase après ce silence (au plus court sans couper les phrases)
 DEBUG_STATS_S = 600      # stats du déchiffrement DAVE toutes les 10 min
 FISH_KEEPWARM_S = 45     # tant que quelqu'un est avec le bot, la voix fish.audio est gardée « chaude » (0,4 s au lieu de 4-6 s)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
@@ -61,6 +61,7 @@ TTS_VOICE = "fr-FR-HenriNeural"  # secours si fish.audio n'est pas configuré
 # Même voix que les sons d'arrivée de Central 46 (faits sur fish.audio) : FISH_API_KEY et
 # FISH_VOICE_ID (l'identifiant du modèle de voix, fish.audio/m/<id>) dans le .env de la VM.
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
+FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro")  # le plus rapide au test (s1 est retiré le 31/12/2026)
 # Secours gratuit : la même voix clonée par le PC de Freydiss (F:/outils/voix-bot, Chatterbox sur la RTX),
 # joignable depuis la VM par un tunnel SSH inverse. Seulement quand le PC est allumé.
 LOCAL_TTS_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:5055/tts")
@@ -240,21 +241,21 @@ def _sim(a: str, b: str) -> float:
 
 
 def _wake(text: str):
-    """Renvoie la demande (texte après « Brams Score ») si la phrase commence par le mot-clé, sinon None.
+    """Cherche « Brams Score » N'IMPORTE OÙ dans la phrase (« attends… Brams Score, mute X »). Renvoie
+    (demande, au_debut) : la demande = le texte après le mot-clé ; au_debut = mot-clé dans les 3 premiers mots.
     Tolère les erreurs de transcription : « Brams » ≈ (Bram, Brahms, Brems…) suivi de « Score » ≈ (Scor, core…),
-    ou un seul mot ≈ « Bramscore », dans les 3 premiers mots (« hey », « euh »… avant)."""
+    ou un seul mot ≈ « Bramscore ». Renvoie (None, False) sans mot-clé."""
     m = WAKE.match(text)
     if m:
-        return text[m.end():].strip()
-    words = list(re.finditer(r"\S+", text))[:5]
+        return text[m.end():].strip(), True
+    words = list(re.finditer(r"\S+", text))
     norm = [_norm_word(w.group()) for w in words]
-    for i in range(min(3, len(words))):
-        one = norm[i]
+    for i, one in enumerate(norm):
         if one and (_sim(one, "bramsscore") >= 0.85 or _sim(one, "bramscore") >= 0.85):
-            return text[words[i].end():].lstrip(" ,.!?:;-").strip()
+            return text[words[i].end():].lstrip(" ,.!?:;-").strip(), i <= 2
         if i + 1 < len(words) and _sim(one, "brams") >= 0.75 and _sim(norm[i + 1], "score") >= 0.75:
-            return text[words[i + 1].end():].lstrip(" ,.!?:;-").strip()
-    return None
+            return text[words[i + 1].end():].lstrip(" ,.!?:;-").strip(), i <= 2
+    return None, False
 
 
 class _SttBusy(Exception):
@@ -461,7 +462,7 @@ class AssistantVocal(commands.Cog):
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
                 async with s.post(FISH_TTS_URL, json={"text": "Ok.", "reference_id": voice, "format": "mp3", "latency": "balanced"},
-                                  headers={"Authorization": f"Bearer {key}", "model": "s1"}) as r:
+                                  headers={"Authorization": f"Bearer {key}", "model": FISH_MODEL}) as r:
                     await r.read()
         except Exception:
             pass
@@ -486,7 +487,7 @@ class AssistantVocal(commands.Cog):
             resp = await session.post(
                 FISH_TTS_URL,
                 json={"text": text, "reference_id": voice, "format": "mp3", "latency": "balanced", "chunk_length": 100},
-                headers={"Authorization": f"Bearer {key}", "model": "s1"})
+                headers={"Authorization": f"Bearer {key}", "model": FISH_MODEL})
             if resp.status != 200:
                 print(f"[VOIX] fish.audio HTTP {resp.status}: {(await resp.text())[:200]}")
                 resp.release()
@@ -858,7 +859,7 @@ class AssistantVocal(commands.Cog):
                 print(f"[VOIX] transcription impossible : {type(e).__name__}: {str(e)[:160]}")
                 return
             t_stt = time.monotonic() - t0
-            q = _wake(text)
+            q, au_debut = _wake(text)
             m = q is not None
             if not m and re.search(r"(?i)\b(bra|bre)h?m|scor", text[:40]):
                 print(f"[VOIX] presque le mot-clé : {text[:50]}")
@@ -877,17 +878,22 @@ class AssistantVocal(commands.Cog):
                 await self._speak("Oui ?")
                 self._followup[user.id] = time.monotonic() + FOLLOWUP_S
                 return
+            if m and au_debut:  # réaction immédiate (son en cache) pendant que l'IA prépare la vraie réponse
+                asyncio.create_task(self._speak("Hmm ?"))
             ch = self.bot.get_channel(CHANNEL_ID)
             member = ch.guild.get_member(user.id) if ch else None
             context = self._context(member) if member else ""
-            suite = not m  # phrase dite sans « Brams » (dans les 20 s de conversation)
+            suite = not m  # phrase dite sans « Brams Score » (dans les 20 s de conversation)
             note = ("\n(Phrase dite SANS t'appeler par ton nom : la personne parle peut-être à quelqu'un d'autre dans le "
                     "vocal. Si ce n'est pas clairement pour toi, réponds {\"reponse\": \"\", \"actions\": []}.)") if suite else ""
+            if m and not au_debut:  # « Brams Score » au milieu de la phrase : on parle peut-être DE lui, pas À lui
+                note = ("\n(Ton nom a été dit au milieu de la phrase : si on parle DE toi à quelqu'un d'autre au lieu de "
+                        "te demander quelque chose, réponds {\"reponse\": \"\", \"actions\": []}.)")
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-8:],
                     {"role": "user", "content": f"{context}\n\n{name} te dit : {question}{note}"}]
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
-            raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=30,
-                                     attempt_timeout=8, prefer="groq", json=True)).strip()
+            raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=10,
+                                     attempt_timeout=4, only="groq", json=True)).strip()
             print(f"[VOIX] délais : transcription {t_stt:.1f} s, IA {time.monotonic() - t0 - t_stt:.1f} s")
             try:
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
@@ -903,7 +909,7 @@ class AssistantVocal(commands.Cog):
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
                     answer = "Pour ça, redis-le en commençant par Brams Score."
                 actions = [a for a in actions if a not in retirees]
-            if not answer and not actions and suite:
+            if not answer and not actions and (suite or not au_debut):
                 return  # la phrase ne lui était pas adressée : il se tait
             if actions and member:
                 print(f"[VOIX] actions : {actions}")
