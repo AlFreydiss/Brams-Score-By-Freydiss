@@ -112,6 +112,8 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"venir\", \"salon\": <id>} : TOI (le bot) tu vas dans ce salon ; sans salon = celui du demandeur\n"
     "- {\"type\": \"suivre\", \"membre\": <id>} : TOI tu suis ce membre de salon en salon (par défaut le demandeur)\n"
     "- {\"type\": \"arreter_suivre\"} : tu arrêtes de suivre quelqu'un\n"
+    "- IMPORTANT : « va dans X et dis / insulte / annonce / clashe… » = TOUJOURS aller_dire (jamais venir), avec le "
+    "texte complet que tu diras là-bas (les insultes ou vannes écrites en entier).\n"
     "- {\"type\": \"aller_dire\", \"salon\": <id>, \"texte\": \"ce que tu vas dire là-bas\"} : TOI tu vas dans un autre "
     "salon dire un message (« va en Détente 8 dire à X que… »), puis tu reviens ; écris le texte tel que tu le diras "
     "là-bas, en t'adressant aux gens de ce salon (ADMIN seulement)\n"
@@ -448,6 +450,14 @@ class AssistantVocal(commands.Cog):
 
         dec.decrypt_rtp = decrypt_rtp
 
+    def _start_listening(self, vc) -> None:
+        if not vc.is_connected() or vc.is_listening():
+            return
+        vc.listen(_Sink(self))
+        self._install_dave(vc)
+        self._mixer.reset()
+        print(f"[VOIX] écoute de {vc.channel.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
+
     async def _watch_loop(self) -> None:
         """Dès que le bot est connecté dans Central 46 avec un client capable d'écouter, on écoute."""
         await self.bot.wait_until_ready()
@@ -459,10 +469,7 @@ class AssistantVocal(commands.Cog):
                 # écoute le salon où il se trouve (Central 46, ou ailleurs si on l'y a déplacé)
                 if (isinstance(vc, voice_recv.VoiceRecvClient) and vc.is_connected()
                         and not vc.is_listening()):
-                    vc.listen(_Sink(self))
-                    self._install_dave(vc)
-                    self._mixer.reset()
-                    print(f"[VOIX] écoute de {vc.channel.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
+                    self._start_listening(vc)
                     # (re)connexion : on rejoint tout de suite la personne suivie si elle est déjà en vocal ailleurs
                     target = self._follow_target(ch.guild)
                     if target and target.voice and target.voice.channel and target.voice.channel != vc.channel:
@@ -473,7 +480,7 @@ class AssistantVocal(commands.Cog):
                     last_stats = time.monotonic()
             except Exception as e:
                 print(f"[VOIX] écoute impossible : {type(e).__name__}: {e}")
-            await asyncio.sleep(5)
+            await asyncio.sleep(1)
 
     def _feed(self, user, pcm: bytes) -> None:  # thread du routeur audio
         now = time.monotonic()
@@ -973,18 +980,17 @@ class AssistantVocal(commands.Cog):
             vc = dest.guild.voice_client
             if vc and vc.is_connected() and vc.channel == dest:
                 return
-            if vc and vc.is_connected() and isinstance(vc, voice_recv.VoiceRecvClient):
-                await vc.move_to(dest)
-            else:
-                # connexion à moitié fermée, ou client sans écoute (laissé par un son d'arrivée) : on repart propre
-                if vc:
-                    try:
-                        await vc.disconnect(force=True)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.5)
-                await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
-            print(f"[VOIX] le bot va dans {dest.name}")
+            t0 = time.monotonic()
+            # move_to avec l'écoute + DAVE bloque souvent (jusqu'à 26 s puis échec) : on se déconnecte et on se
+            # reconnecte directement dans le nouveau salon (~1-2 s), puis on relance l'écoute tout de suite
+            if vc:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+            vc = await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
+            self._start_listening(vc)
+            print(f"[VOIX] le bot va dans {dest.name} ({time.monotonic() - t0:.1f} s)")
 
     def _follow_target(self, guild):
         """Membre suivi : celui de /suis_moi, sinon Freydiss (s'il est en vocal) tant que le suivi auto est actif."""
