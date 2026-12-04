@@ -801,7 +801,9 @@ class AssistantVocal(commands.Cog):
 
     def _context(self, member: discord.Member) -> str:
         guild = member.guild
-        proprio = " — PROPRIÉTAIRE du bot : l'action code lui est permise" if member.id in AUTO_FOLLOW_IDS else ""
+        proprio = (" — PROPRIÉTAIRE du bot : pour TOUT ce qu'aucune autre action ne couvre (créer/renommer un salon, "
+                   "infos du serveur, compter des membres, épingler, réagir, etc.), utilise l'action code au lieu de "
+                   "dire que c'est impossible") if member.id in AUTO_FOLLOW_IDS else ""
         lines = [f"Demandeur : {member.display_name} (id {member.id}{', fille : parle-lui au féminin' if member.id in FEMININE_IDS else ''}{proprio}), "
                  f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
                  f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
@@ -1312,7 +1314,8 @@ class AssistantVocal(commands.Cog):
             # vraie question (pourquoi, comment, explique…) ou phrase longue : l'IA réfléchit un peu plus
             vraie_question = len(question.split()) >= 10 or re.search(
                 r"(?i)\b(pourquoi|comment|explique|c'est quoi|combien|quel(le)?s?|différence|conseil|calcule|histoire)\b", question)
-            raw = (await self._ask_llm(msgs, "medium" if vraie_question else "low")).strip()
+            proprio = member is not None and member.id in AUTO_FOLLOW_IDS  # peut demander du code : plus de place
+            raw = (await self._ask_llm(msgs, "medium" if (vraie_question or proprio) else "low")).strip()
             print(f"[VOIX] délais : transcription {t_stt:.1f} s, IA {time.monotonic() - t0 - t_stt:.1f} s")
             try:
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
