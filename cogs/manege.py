@@ -50,6 +50,8 @@ ARRIVAL_SOUND = os.path.join(_SOUNDS_DIR, "central46_clochard.mp3")
 # Membres sans droit propre mais mis dans un salon gardé par un déplaceur autorisé : retenus ici (fichier local
 # de la VM, hors git) pour que la ronde de vérification ne les sorte pas, même après un redémarrage du bot.
 _ADMIS_PATH = os.path.join(os.path.dirname(_SOUNDS_DIR), "central46_admis.json")
+CAMP_CHANNEL_ID = 1554871712137347164  # le bot reste connecté ici en permanence (farm vocal)
+CAMP_CHECK_S = 60  # vérifie qu'il y est toujours (il en sort pour jouer un son ailleurs, puis y revient)
 GUARD_SWEEP_S = 30  # ronde : sort toute personne présente sans autorisation (rattrape les arrivées ratées)
 _BLAZE_SOUNDS  = [os.path.join(_SOUNDS_DIR, f"central46_blaze_{i}.mp3") for i in range(1, 5)]
 _HAKUJI_SOUNDS = [os.path.join(_SOUNDS_DIR, f"central46_hakuji_{i}.mp3") for i in range(1, 4)]
@@ -118,13 +120,40 @@ class ManegeCog(commands.Cog):
         self._admitted: dict[int, set[int]] = self._load_admitted()  # salon gardé -> membres admis
         self._deciding: set[int] = set()  # membres dont l'arrivée est en cours d'examen (la ronde attend)
         self._sweeper: asyncio.Task | None = None
+        self._camper: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
         self._sweeper = asyncio.create_task(self._sweep_loop())
+        self._camper = asyncio.create_task(self._camp_loop())
 
     async def cog_unload(self) -> None:
         if self._sweeper:
             self._sweeper.cancel()
+        if self._camper:
+            self._camper.cancel()
+
+    async def _camp_loop(self) -> None:
+        """Garde le bot connecté dans Central 46 (sourd). Les sons d'arrivée le déconnectent puis le
+        reconnectent ailleurs : on attend qu'aucun son ne passe avant de le renvoyer au camp."""
+        await self.bot.wait_until_ready()
+        while True:
+            try:
+                ch = self.bot.get_channel(CAMP_CHANNEL_ID)
+                if isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+                    lock = getattr(self.bot, "_entry_sound_locks", {}).get(ch.guild.id)
+                    vc = ch.guild.voice_client
+                    if not (lock and lock.locked()) and not (vc and vc.is_playing()):
+                        if vc is None or not vc.is_connected():
+                            if vc:
+                                await vc.disconnect(force=True)
+                            await ch.connect(timeout=10, self_deaf=True)
+                            print(f"[CAMP] connecté dans {ch.name}")
+                        elif vc.channel != ch:
+                            await vc.move_to(ch)
+                            print(f"[CAMP] revenu dans {ch.name}")
+            except Exception as e:
+                print(f"[CAMP] connexion impossible : {type(e).__name__}: {e}")
+            await asyncio.sleep(CAMP_CHECK_S)
 
     @staticmethod
     def _load_admitted() -> dict[int, set[int]]:
