@@ -70,6 +70,9 @@ STT_MODEL = "whisper-large-v3"  # le modèle complet : plus juste que la version
 # Groq limite chaque modèle de transcription à 20 phrases/minute : quand le premier sature, on passe au second
 # (quota séparé). Si les deux saturent, la phrase est ignorée sans rien dire.
 STT_MODELS = (STT_MODEL, "whisper-large-v3-turbo")
+# IA de la réponse : 2 modèles Groq à quotas séparés (8 000 tokens/min chacun en gratuit)
+LLM_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+LLM_MAX_TOKENS = 400
 # Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
 STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
              "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
@@ -288,7 +291,8 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
-        self._stt_until: dict[str, float] = {}  # modèle de transcription -> saturé jusqu'à
+        self._stt_until: dict[str, float] = {}
+        self._llm_until: dict[str, float] = {}  # modèle d'IA -> saturé jusqu'à  # modèle de transcription -> saturé jusqu'à
         self._stt_busy_log = 0.0
         self._pumps: set[asyncio.Task] = set()  # flux fish.audio en cours
         self._fish_last = 0.0
@@ -602,19 +606,44 @@ class AssistantVocal(commands.Cog):
         print(f"[VOIX] musique : {title}")
         return title
 
+    async def _ask_llm(self, msgs: list[dict]) -> str:
+        """Groq gratuit : 8 000 tokens/minute PAR modèle. On essaie gpt-oss-120b puis gpt-oss-20b (quota à part) ;
+        un modèle saturé est mis de côté le temps indiqué par Groq seulement (pas 10 min)."""
+        keys = ai.groq_keys()
+        if not keys:
+            raise RuntimeError("GROQ_API_KEY manquante")
+        last = None
+        for model in LLM_MODELS:
+            if time.monotonic() < self._llm_until.get(model, 0):
+                continue
+            try:
+                return await ai._openai_call(ai._GROQ_BASE, model, keys[0], msgs, max_tokens=LLM_MAX_TOKENS,
+                                             temperature=0.5, json=True, timeout=5)
+            except Exception as e:
+                last = e
+                txt = str(e)
+                if "429" in txt:
+                    m = re.search(r"try again in ([0-9.]+)(ms|s)", txt)
+                    wait = (float(m.group(1)) / (1000 if m.group(2) == "ms" else 1)) if m else 20.0
+                    self._llm_until[model] = time.monotonic() + min(max(wait, 1.0), 60.0)
+                print(f"[VOIX] IA {model} : {txt[:120]}")
+        raise RuntimeError(f"IA indisponible ({type(last).__name__ if last else 'modèles saturés'})")
+
     def _context(self, member: discord.Member) -> str:
         guild = member.guild
         lines = [f"Demandeur : {member.display_name} (id {member.id}), "
                  f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
                  f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
                  f"(id {member.voice.channel.id if member.voice and member.voice.channel else '?'})."]
-        lines.append("Membres en vocal :")
+        lines.append("Membres en vocal (id | pseudo | salon) :")
+        n = 0
         for ch in guild.voice_channels:
             for m in ch.members:
-                if not m.bot:
-                    lines.append(f"- {m.id} | {m.display_name} ({m.name}) | salon {ch.name}")
-        lines.append("Salons vocaux :")
-        lines += [f"- {c.id} | {c.name}" for c in guild.voice_channels]
+                if not m.bot and n < 25:
+                    lines.append(f"{m.id}|{m.display_name}|{ch.name}")
+                    n += 1
+        lines.append("Salons vocaux (id | nom) :")
+        lines += [f"{c.id}|{c.name}" for c in guild.voice_channels[:40]]
         lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
         return "\n".join(lines)
 
@@ -922,11 +951,10 @@ class AssistantVocal(commands.Cog):
             if m and not au_debut:  # « Brams Score » au milieu de la phrase : on parle peut-être DE lui, pas À lui
                 note = ("\n(Ton nom a été dit au milieu de la phrase : si on parle DE toi à quelqu'un d'autre au lieu de "
                         "te demander quelque chose, réponds {\"reponse\": \"\", \"actions\": []}.)")
-            msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-8:],
+            msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-4:],
                     {"role": "user", "content": f"{context}\n\n{name} te dit : {question}{note}"}]
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
-            raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=10,
-                                     attempt_timeout=4, only="groq", json=True)).strip()
+            raw = (await self._ask_llm(msgs)).strip()
             print(f"[VOIX] délais : transcription {t_stt:.1f} s, IA {time.monotonic() - t0 - t_stt:.1f} s")
             try:
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
@@ -954,7 +982,7 @@ class AssistantVocal(commands.Cog):
             answer = re.sub(r"[*_`#>{}\[\]]", "", answer)[:600]
             self._history += [{"role": "user", "content": f"{name} te dit : {question}"},
                               {"role": "assistant", "content": answer}]
-            self._history = self._history[-8:]
+            self._history = self._history[-4:]
             print(f"[VOIX] réponse : {answer}")
             await self._speak(answer)
             self._followup[user.id] = time.monotonic() + FOLLOWUP_S
