@@ -291,8 +291,9 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
-        self._stt_until: dict[str, float] = {}
-        self._llm_until: dict[str, float] = {}  # modèle d'IA -> saturé jusqu'à  # modèle de transcription -> saturé jusqu'à
+        self._stt_until: dict[tuple, float] = {}  # (clé, modèle de transcription) -> saturé jusqu'à
+        self._llm_until: dict[tuple, float] = {}  # (clé, modèle d'IA) -> saturé jusqu'à
+        self._rr = 0  # tourniquet des clés Groq  # modèle de transcription -> saturé jusqu'à
         self._stt_busy_log = 0.0
         self._pumps: set[asyncio.Task] = set()  # flux fish.audio en cours
         self._fish_last = 0.0
@@ -408,14 +409,12 @@ class AssistantVocal(commands.Cog):
         return STT_VOCAB + (" " + ", ".join(names) + "." if names else "")
 
     async def _transcribe(self, wav: bytes) -> str:
-        keys = ai.groq_keys()
-        if not keys:
-            raise RuntimeError("GROQ_API_KEY manquante")
+        pairs = self._pairs(STT_MODELS)
         prompt = self._stt_prompt()[:800]
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as s:
-            for model in STT_MODELS:
-                if time.monotonic() < self._stt_until.get(model, 0):
+            for key, model in pairs:
+                if time.monotonic() < self._stt_until.get((key, model), 0):
                     continue
                 form = aiohttp.FormData()
                 form.add_field("file", wav, filename="voix.wav", content_type="audio/wav")
@@ -425,14 +424,14 @@ class AssistantVocal(commands.Cog):
                 form.add_field("temperature", "0")
                 form.add_field("response_format", "json")
                 async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                                  data=form, headers={"Authorization": f"Bearer {keys[0]}"}) as r:
+                                  data=form, headers={"Authorization": f"Bearer {key}"}) as r:
                     body = await r.json(content_type=None)
                     if r.status == 429:  # quota par minute atteint : ce modèle est mis de côté le temps indiqué
                         try:
                             wait = float(r.headers.get("retry-after") or 20)
                         except ValueError:
                             wait = 20.0
-                        self._stt_until[model] = time.monotonic() + min(max(wait, 2.0), 120.0)
+                        self._stt_until[(key, model)] = time.monotonic() + min(max(wait, 2.0), 120.0)
                         continue
                     if r.status != 200:
                         raise RuntimeError(f"STT HTTP {r.status}: {str(body)[:200]}")
@@ -606,18 +605,26 @@ class AssistantVocal(commands.Cog):
         print(f"[VOIX] musique : {title}")
         return title
 
-    async def _ask_llm(self, msgs: list[dict]) -> str:
-        """Groq gratuit : 8 000 tokens/minute PAR modèle. On essaie gpt-oss-120b puis gpt-oss-20b (quota à part) ;
-        un modèle saturé est mis de côté le temps indiqué par Groq seulement (pas 10 min)."""
+    def _pairs(self, models) -> list[tuple[str, str]]:
+        """Toutes les combinaisons (clé Groq, modèle), en commençant par une clé différente à chaque appel :
+        la charge se répartit toute seule entre les clés, et une clé saturée est sautée."""
         keys = ai.groq_keys()
         if not keys:
             raise RuntimeError("GROQ_API_KEY manquante")
+        start = self._rr % len(keys)
+        self._rr += 1
+        keys = keys[start:] + keys[:start]
+        return [(k, m) for m in models for k in keys]
+
+    async def _ask_llm(self, msgs: list[dict]) -> str:
+        """Groq gratuit : 8 000 tokens/minute PAR modèle. On essaie gpt-oss-120b puis gpt-oss-20b (quota à part) ;
+        un modèle saturé est mis de côté le temps indiqué par Groq seulement (pas 10 min)."""
         last = None
-        for model in LLM_MODELS:
-            if time.monotonic() < self._llm_until.get(model, 0):
+        for key, model in self._pairs(LLM_MODELS):
+            if time.monotonic() < self._llm_until.get((key, model), 0):
                 continue
             try:
-                return await ai._openai_call(ai._GROQ_BASE, model, keys[0], msgs, max_tokens=LLM_MAX_TOKENS,
+                return await ai._openai_call(ai._GROQ_BASE, model, key, msgs, max_tokens=LLM_MAX_TOKENS,
                                              temperature=0.5, json=True, timeout=5)
             except Exception as e:
                 last = e
@@ -625,7 +632,7 @@ class AssistantVocal(commands.Cog):
                 if "429" in txt:
                     m = re.search(r"try again in ([0-9.]+)(ms|s)", txt)
                     wait = (float(m.group(1)) / (1000 if m.group(2) == "ms" else 1)) if m else 20.0
-                    self._llm_until[model] = time.monotonic() + min(max(wait, 1.0), 60.0)
+                    self._llm_until[(key, model)] = time.monotonic() + min(max(wait, 1.0), 60.0)
                 print(f"[VOIX] IA {model} : {txt[:120]}")
         raise RuntimeError(f"IA indisponible ({type(last).__name__ if last else 'modèles saturés'})")
 

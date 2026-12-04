@@ -182,8 +182,14 @@ def gemini_keys() -> list[str]:
 
 
 def groq_keys() -> list[str]:
-    k = os.environ.get("GROQ_API_KEY", "")
-    return [k] if k else []
+    """GROQ_API_KEY, GROQ_API_KEY_1, GROQ_API_KEY_2… (sans doublon). Attention : les clés d'un même compte Groq
+    partagent le même quota ; seules des clés de comptes/organisations différents l'augmentent."""
+    keys = []
+    for name in ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(1, 11)]:
+        k = os.environ.get(name, "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
 
 
 def has_keys() -> bool:
