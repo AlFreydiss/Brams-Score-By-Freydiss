@@ -126,6 +126,7 @@ class ManegeCog(commands.Cog):
         self._deciding: set[int] = set()  # membres dont l'arrivée est en cours d'examen (la ronde attend)
         self._sweeper: asyncio.Task | None = None
         self._camper: asyncio.Task | None = None
+        self._assistant_moves: set[tuple[int, int]] = set()  # (guild, membre) déplacés par l'assistant vocal pour un admin
 
     async def cog_load(self) -> None:
         self._sweeper = asyncio.create_task(self._sweep_loop())
@@ -280,7 +281,7 @@ class ManegeCog(commands.Cog):
         if mover_id is None:
             return False
         if mover_id == self.bot.user.id:  # le bot : seulement pour /manege (ses renvois ne comptent pas)
-            return (member.guild.id, member.id) in self._runs
+            return (member.guild.id, member.id) in self._runs or (member.guild.id, member.id) in self._assistant_moves
         if mover_id in GUARD_MOVER_IDS:
             return True
         mover = member.guild.get_member(mover_id)

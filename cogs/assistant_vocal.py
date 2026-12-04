@@ -8,7 +8,9 @@ déchiffrement de transport, avant le décodage opus.
 """
 import array
 import asyncio
+import collections
 import io
+import json
 import os
 import re
 import tempfile
@@ -29,6 +31,11 @@ except Exception as _e:  # paquet absent : l'assistant reste simplement inactif
     print(f"[VOIX] assistant vocal désactivé : {type(_e).__name__}: {_e}")
 
 from utils import ai
+
+try:
+    import audioop  # mixage musique + voix (présent jusqu'à Python 3.12)
+except ImportError:
+    audioop = None
 
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
@@ -51,10 +58,95 @@ WAKE = re.compile(
 
 SYSTEM_PROMPT = (
     "Tu es Brams Score, le bot du serveur Discord de Brams, et tu parles à l'oral dans le salon vocal "
-    "Central 46. Réponds en français, ton familier et détendu, comme un pote dans le vocal. "
-    "Ta réponse sera lue à voix haute : 1 à 3 phrases courtes, pas d'emoji, pas de markdown, pas de liste, "
-    "pas d'URL. Si on te demande quelque chose que tu ne peux pas faire depuis le vocal, dis-le simplement."
+    "Central 46. Ton familier et détendu, comme un pote dans le vocal.\n"
+    "Tu réponds UNIQUEMENT avec un objet JSON : {\"reponse\": \"ce que tu dis à voix haute\", \"actions\": [...]}.\n"
+    "\"reponse\" : en français, 1 à 3 phrases courtes, pas d'emoji, pas de markdown, pas d'URL.\n"
+    "\"actions\" : liste vide sauf si on te demande clairement de FAIRE quelque chose. Actions possibles :\n"
+    "- {\"type\": \"deplacer\", \"membre\": <id>, \"salon\": <id>} : déplacer un membre (ADMIN seulement)\n"
+    "- {\"type\": \"deconnecter\", \"membre\": <id>} : sortir un membre du vocal (ADMIN seulement)\n"
+    "- {\"type\": \"musique\", \"recherche\": \"titre artiste\"} : lancer une musique (YouTube)\n"
+    "- {\"type\": \"stop_musique\"} : couper la musique\n"
+    "- {\"type\": \"volume\", \"niveau\": 0-100} : volume de la musique\n"
+    "Utilise uniquement les identifiants des listes fournies (membres en vocal, salons). Les noms entendus sont "
+    "transcrits à l'oral, donc approximatifs : prends le plus proche. « Ici » ou « avec moi » = le salon du demandeur. "
+    "Si le demandeur n'est pas admin et demande de déplacer ou déconnecter quelqu'un, refuse gentiment, sans action. "
+    "Si tu ne trouves pas le membre ou le salon, dis-le, sans action."
 )
+SILENT_FRAME = b"\x00" * 3840  # 20 ms de PCM 48 kHz stéréo 16 bits
+MUSIC_VOLUME = 0.15
+_YTDL_OPTS = {"format": "bestaudio/best", "noplaylist": True, "quiet": True, "no_warnings": True,
+              "default_search": "ytsearch1", "source_address": "0.0.0.0"}
+_FFMPEG_STREAM = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
+
+
+def _mul(frame: bytes, factor: float) -> bytes:
+    if audioop:
+        return audioop.mul(frame, 2, factor)
+    a = array.array("h", frame)
+    return array.array("h", (max(-32768, min(32767, int(x * factor))) for x in a)).tobytes()
+
+
+def _add(a: bytes, b: bytes) -> bytes:
+    if audioop:
+        return audioop.add(a, b, 2)
+    x, y = array.array("h", a), array.array("h", b)
+    return array.array("h", (max(-32768, min(32767, i + j)) for i, j in zip(x, y))).tobytes()
+
+
+class _Mixer(discord.AudioSource):
+    """Une seule source jouée en continu : musique (baissée pendant que le bot parle) + phrases du bot."""
+
+    def __init__(self):
+        self.music: discord.AudioSource | None = None
+        self.music_title = ""
+        self.volume = MUSIC_VOLUME
+        self.speech: collections.deque = collections.deque()
+        self.lock = threading.Lock()
+
+    def read(self) -> bytes:
+        with self.lock:
+            m = self.music.read() if self.music else b""
+            if self.music and not m:
+                self.music.cleanup()
+                self.music, self.music_title = None, ""
+            sp = b""
+            while self.speech and not sp:
+                sp = self.speech[0].read()
+                if not sp:
+                    self.speech.popleft().cleanup()
+            if not m and not sp:
+                return b""  # plus rien : la lecture s'arrête, relancée au prochain son
+        m = m.ljust(3840, b"\x00")[:3840] if m else SILENT_FRAME
+        sp = sp.ljust(3840, b"\x00")[:3840] if sp else SILENT_FRAME
+        duck = 0.25 if sp is not SILENT_FRAME else 1.0
+        return _add(_mul(m, self.volume * duck), sp)
+
+    def is_opus(self) -> bool:
+        return False
+
+    def stop_music(self) -> None:
+        with self.lock:
+            if self.music:
+                self.music.cleanup()
+            self.music, self.music_title = None, ""
+
+    def cleanup(self) -> None:  # appelé quand la lecture s'arrête (déconnexion) : on vide tout
+        with self.lock:
+            for src in [self.music, *self.speech]:
+                if src:
+                    try:
+                        src.cleanup()
+                    except Exception:
+                        pass
+            self.music, self.music_title = None, ""
+            self.speech.clear()
+
+
+def _is_admin(member: discord.Member) -> bool:
+    """Admin du serveur, ou déplaceur autorisé de Central 46 (Freydiss, Hakuji, rôle Division 0)."""
+    from cogs import manege
+    return (member.guild_permissions.administrator or member.id in manege.GUARD_MOVER_IDS
+            or any(r.id in manege.GUARD_MOVER_ROLES for r in member.roles))
 
 
 def _rms(pcm: bytes) -> float:
@@ -104,6 +196,7 @@ class AssistantVocal(commands.Cog):
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
+        self._mixer = _Mixer()
 
     async def cog_load(self) -> None:
         if voice_recv is None:
@@ -229,6 +322,100 @@ class AssistantVocal(commands.Cog):
             print(f"[VOIX] fish.audio impossible : {type(e).__name__}: {e}")
             return False
 
+    def _ensure_playing(self, vc) -> bool:
+        if not vc.is_connected():
+            return False
+        if vc.is_playing() and vc.source is self._mixer:
+            return True
+        if vc.is_playing():  # autre son (arrivée) en cours : on ne le coupe pas
+            return False
+        vc.play(self._mixer)
+        return True
+
+    async def _play_music(self, vc, query: str) -> str:
+        import yt_dlp
+        loop = asyncio.get_running_loop()
+
+        def _search():
+            with yt_dlp.YoutubeDL(_YTDL_OPTS) as ydl:
+                data = ydl.extract_info(query, download=False)
+                if "entries" in data:
+                    data = data["entries"][0]
+                return data["url"], data.get("title") or query
+
+        url, title = await loop.run_in_executor(None, _search)
+        src = discord.FFmpegPCMAudio(url, **_FFMPEG_STREAM)
+        with self._mixer.lock:
+            if self._mixer.music:
+                self._mixer.music.cleanup()
+            self._mixer.music, self._mixer.music_title = src, title
+        self._ensure_playing(vc)
+        print(f"[VOIX] musique : {title}")
+        return title
+
+    def _context(self, member: discord.Member) -> str:
+        guild = member.guild
+        lines = [f"Demandeur : {member.display_name} (id {member.id}), "
+                 f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
+                 f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
+                 f"(id {member.voice.channel.id if member.voice and member.voice.channel else '?'})."]
+        lines.append("Membres en vocal :")
+        for ch in guild.voice_channels:
+            for m in ch.members:
+                if not m.bot:
+                    lines.append(f"- {m.id} | {m.display_name} ({m.name}) | salon {ch.name}")
+        lines.append("Salons vocaux :")
+        lines += [f"- {c.id} | {c.name}" for c in guild.voice_channels]
+        lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
+        return "\n".join(lines)
+
+    async def _run_actions(self, member: discord.Member, actions: list) -> list[str]:
+        """Exécute les actions demandées. Les droits sont revérifiés ici (on ne se fie pas à l'IA)."""
+        guild, problems = member.guild, []
+        ch = self.bot.get_channel(CHANNEL_ID)
+        vc = guild.voice_client
+        for a in actions[:5]:
+            if not isinstance(a, dict):
+                continue
+            kind = a.get("type")
+            try:
+                if kind in ("deplacer", "deconnecter"):
+                    if not _is_admin(member):
+                        problems.append("pas admin")
+                        continue
+                    target = guild.get_member(int(a.get("membre", 0)))
+                    if not target or not target.voice:
+                        problems.append("membre introuvable en vocal")
+                        continue
+                    if kind == "deconnecter":
+                        await target.move_to(None, reason=f"Assistant vocal, demandé par {member}")
+                        print(f"[VOIX] {member} : {target} déconnecté")
+                        continue
+                    dest = guild.get_channel(int(a.get("salon", 0)))
+                    if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)):
+                        problems.append("salon introuvable")
+                        continue
+                    manege = self.bot.get_cog("ManegeCog")
+                    if manege is not None:  # la garde de Central 46 laisse passer ce déplacement demandé par un admin
+                        manege._assistant_moves.add((guild.id, target.id))
+                        asyncio.get_running_loop().call_later(15, manege._assistant_moves.discard, (guild.id, target.id))
+                    await target.move_to(dest, reason=f"Assistant vocal, demandé par {member}")
+                    print(f"[VOIX] {member} : {target} déplacé dans {dest.name}")
+                elif kind == "musique":
+                    if not vc or not vc.is_connected():
+                        problems.append("pas connecté")
+                        continue
+                    await self._play_music(vc, str(a.get("recherche") or "")[:200])
+                elif kind == "stop_musique":
+                    self._mixer.stop_music()
+                elif kind == "volume":
+                    niveau = max(0, min(100, int(a.get("niveau", 50))))
+                    self._mixer.volume = MUSIC_VOLUME * niveau / 50  # 50 = volume par défaut
+            except Exception as e:
+                problems.append(f"{kind} : {type(e).__name__}")
+                print(f"[VOIX] action {a} en échec : {type(e).__name__}: {e}")
+        return problems
+
     async def _speak(self, text: str) -> None:
         import edge_tts
         ch = self.bot.get_channel(CHANNEL_ID)
@@ -240,17 +427,15 @@ class AssistantVocal(commands.Cog):
         try:
             if not await self._fish_tts(text, path):
                 await edge_tts.Communicate(text, TTS_VOICE).save(path)
-            for _ in range(40):  # un son en cours : on attend qu'il finisse (10 s max)
-                if not vc.is_playing():
+            src = discord.FFmpegPCMAudio(path, options="-vn")
+            with self._mixer.lock:
+                self._mixer.speech.append(src)
+            if not self._ensure_playing(vc):
+                return
+            for _ in range(240):  # attend la fin de la phrase (60 s max) avant d'effacer le fichier
+                if src not in self._mixer.speech:
                     break
                 await asyncio.sleep(0.25)
-            if vc.is_playing() or not vc.is_connected():
-                return
-            loop = asyncio.get_running_loop()
-            done = asyncio.Event()
-            vc.play(discord.FFmpegPCMAudio(path, options="-vn"),
-                    after=lambda err: loop.call_soon_threadsafe(done.set))
-            await asyncio.wait_for(done.wait(), timeout=60)
         finally:
             try:
                 os.remove(path)
@@ -270,14 +455,28 @@ class AssistantVocal(commands.Cog):
             if not question:
                 await self._speak("Oui ?")
                 return
+            ch = self.bot.get_channel(CHANNEL_ID)
+            member = ch.guild.get_member(user.id) if ch else None
+            context = self._context(member) if member else ""
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-8:],
-                    {"role": "user", "content": f"{name} te dit : {question}"}]
+                    {"role": "user", "content": f"{context}\n\n{name} te dit : {question}"}]
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
-            answer = (await ai.complete(msgs, max_tokens=600, temperature=0.7, deadline=30,
-                                        attempt_timeout=8, prefer="groq")).strip()
+            raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=30,
+                                     attempt_timeout=8, prefer="groq", json=True)).strip()
+            try:
+                data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+            except ValueError:
+                data = {"reponse": raw, "actions": []}
+            answer = str(data.get("reponse") or "").strip()
+            actions = data.get("actions") or []
+            if actions and member:
+                print(f"[VOIX] actions : {actions}")
+                problems = await self._run_actions(member, actions if isinstance(actions, list) else [actions])
+                if problems:
+                    answer = (answer + " " if answer else "") + "Par contre j'ai pas réussi : " + ", ".join(problems) + "."
             if not answer:
-                answer = "J'ai pas de réponse là, redemande-moi."
-            answer = re.sub(r"[*_`#>]", "", answer)[:600]
+                answer = "C'est fait." if actions else "J'ai pas de réponse là, redemande-moi."
+            answer = re.sub(r"[*_`#>{}\[\]]", "", answer)[:600]
             self._history += [{"role": "user", "content": f"{name} te dit : {question}"},
                               {"role": "assistant", "content": answer}]
             self._history = self._history[-8:]
