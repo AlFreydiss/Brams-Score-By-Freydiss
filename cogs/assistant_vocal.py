@@ -307,6 +307,16 @@ class AssistantVocal(commands.Cog):
         key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
         if not key or not voice:
             return False
+        # fish.audio est payant au caractère : les phrases courtes (« Oui ? », « C'est fait. »…) sont gardées
+        import hashlib, shutil
+        cached = None
+        if len(text) <= 60:
+            cache_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "tts")
+            os.makedirs(cache_dir, exist_ok=True)
+            cached = os.path.join(cache_dir, hashlib.sha1(f"{voice}|{text}".encode()).hexdigest() + ".mp3")
+            if os.path.exists(cached):
+                shutil.copyfile(cached, path)
+                return True
         try:
             timeout = aiohttp.ClientTimeout(total=20)
             async with aiohttp.ClientSession(timeout=timeout) as s:
@@ -318,6 +328,8 @@ class AssistantVocal(commands.Cog):
                         return False
                     with open(path, "wb") as f:
                         f.write(await r.read())
+            if cached:
+                shutil.copyfile(path, cached)
             return True
         except Exception as e:
             print(f"[VOIX] fish.audio impossible : {type(e).__name__}: {e}")
