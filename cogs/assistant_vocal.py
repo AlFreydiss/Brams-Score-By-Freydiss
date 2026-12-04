@@ -57,8 +57,8 @@ WAKE = re.compile(
 )
 
 SYSTEM_PROMPT = (
-    "Tu es Brams Score, le bot du serveur Discord de Brams, et tu parles à l'oral dans le salon vocal "
-    "Central 46. Ton familier et détendu, comme un pote dans le vocal.\n"
+    "Tu es Brams Score, le bot du serveur Discord de Brams, et tu parles à l'oral dans un salon vocal "
+    "(Central 46 en général). Ton familier et détendu, comme un pote dans le vocal.\n"
     "Tu réponds UNIQUEMENT avec un objet JSON : {\"reponse\": \"ce que tu dis à voix haute\", \"actions\": [...]}.\n"
     "\"reponse\" : en français, 1 à 3 phrases courtes, pas d'emoji, pas de markdown, pas d'URL.\n"
     "\"actions\" : liste vide sauf si on te demande clairement de FAIRE quelque chose. Actions possibles :\n"
@@ -242,11 +242,12 @@ class AssistantVocal(commands.Cog):
             try:
                 ch = self.bot.get_channel(CHANNEL_ID)
                 vc = ch.guild.voice_client if ch else None
+                # écoute le salon où il se trouve (Central 46, ou ailleurs si on l'y a déplacé)
                 if (isinstance(vc, voice_recv.VoiceRecvClient) and vc.is_connected()
-                        and vc.channel == ch and not vc.is_listening()):
+                        and not vc.is_listening()):
                     vc.listen(_Sink(self))
                     self._install_dave(vc)
-                    print(f"[VOIX] écoute de {ch.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
+                    print(f"[VOIX] écoute de {vc.channel.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
                 if time.monotonic() - last_stats > 600 and any(self._stats.values()):
                     print(f"[VOIX] paquets DAVE : {self._stats}")
                     self._stats.update(ok=0, fail=0, nouid=0)
