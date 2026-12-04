@@ -96,7 +96,8 @@ SYSTEM_PROMPT = (
     "Tu réponds UNIQUEMENT avec un objet JSON : {\"reponse\": \"ce que tu dis à voix haute\", \"actions\": [...]}.\n"
     "\"reponse\" : en français, 1 à 3 phrases courtes, pas d'emoji, pas de markdown, pas d'URL.\n"
     "\"actions\" : liste vide sauf si on te demande clairement de FAIRE quelque chose. Actions possibles :\n"
-    "- {\"type\": \"deplacer\", \"membre\": <id>, \"salon\": <id>} : déplacer un membre (ADMIN seulement)\n"
+    "- {\"type\": \"deplacer\", \"membre\": <id ou \"tous\">, \"salon\": <id>} : déplacer un membre ; \"tous\" = "
+    "toutes les personnes du salon du demandeur (« move-nous », « déplace tout le monde ») (ADMIN seulement)\n"
     "- {\"type\": \"deconnecter\", \"membre\": <id>} : sortir un membre du vocal (ADMIN seulement)\n"
     "- {\"type\": \"musique\", \"recherche\": \"titre artiste\"} : lancer une musique (YouTube)\n"
     "- {\"type\": \"stop_musique\"} : couper la musique\n"
@@ -199,6 +200,58 @@ def _is_admin(member: discord.Member) -> bool:
     """Déplacer / déconnecter / mute / sourdine par la voix : vrais admins du serveur (permission Administrateur)
     et les 2 comptes de Freydiss. La Division 0 et les déplaceurs de Central 46 n'y ont PAS droit."""
     return member.guild_permissions.administrator or member.id in AUTO_FOLLOW_IDS
+
+
+def _clean_name(name: str) -> str:
+    """« 👑・Central 46 » -> « Central 46 » (emojis et séparateurs retirés)."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s'-]", " ", name)).strip()
+
+
+def _key(text: str) -> str:
+    t = unicodedata.normalize("NFKD", text.lower())
+    return " ".join("".join(c if c.isalnum() else " " for c in t).split())
+
+
+def _channel_in_text(guild, text: str):
+    """Salon vocal dont le nom est prononcé dans la phrase (« central 46 », « détente 1 »…), s'il n'y en a qu'un."""
+    q = f" {_key(text)} "
+    found = [c for c in guild.voice_channels if _key(_clean_name(c.name)) and f" {_key(_clean_name(c.name))} " in q]
+    return found[0] if len(found) == 1 else None  # deux salons cités (« de X vers Y ») : on laisse l'IA trancher
+
+
+def _resolve_channel(guild, val):
+    try:
+        ch = guild.get_channel(int(val))
+        if isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+            return ch
+    except (TypeError, ValueError):
+        pass
+    k = _key(str(val or ""))
+    if not k:
+        return None
+    best = max(guild.voice_channels, key=lambda c: _sim(_key(_clean_name(c.name)), k), default=None)
+    return best if best and _sim(_key(_clean_name(best.name)), k) >= 0.7 else None
+
+
+def _resolve_members(guild, val, requester) -> list:
+    """id, pseudo approximatif, ou « tous » (= les personnes du salon du demandeur)."""
+    if str(val).lower() in ("tous", "nous", "tout le monde", "everyone", "all"):
+        ch = requester.voice.channel if requester.voice else None
+        return [m for m in (ch.members if ch else []) if not m.bot]
+    try:
+        m = guild.get_member(int(val))
+        if m:
+            return [m]
+    except (TypeError, ValueError):
+        pass
+    k = _key(str(val or ""))
+    if not k:
+        return []
+    people = [m for c in guild.voice_channels for m in c.members if not m.bot]
+    best = max(people, key=lambda m: max(_sim(_key(m.display_name), k), _sim(_key(m.name), k)), default=None)
+    if best and max(_sim(_key(best.display_name), k), _sim(_key(best.name), k)) >= 0.6:
+        return [best]
+    return []
 
 
 def _rms(pcm: bytes) -> float:
@@ -642,19 +695,19 @@ class AssistantVocal(commands.Cog):
                  f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
                  f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
                  f"(id {member.voice.channel.id if member.voice and member.voice.channel else '?'})."]
-        lines.append("Membres en vocal (id | pseudo | salon) :")
+        lines.append("Membres en vocal (pseudo = id, salon) :")
         n = 0
         for ch in guild.voice_channels:
             for m in ch.members:
                 if not m.bot and n < 25:
-                    lines.append(f"{m.id}|{m.display_name}|{ch.name}")
+                    lines.append(f"{m.display_name} = {m.id} (salon {_clean_name(ch.name)})")
                     n += 1
-        lines.append("Salons vocaux (id | nom) :")
-        lines += [f"{c.id}|{c.name}" for c in guild.voice_channels[:40]]
+        lines.append("Salons vocaux (nom = id, recopie l'id EXACT du salon demandé) :")
+        lines += [f"{_clean_name(c.name)} = {c.id}" for c in guild.voice_channels[:40]]
         lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
         return "\n".join(lines)
 
-    async def _run_actions(self, member: discord.Member, actions: list) -> list[str]:
+    async def _run_actions(self, member: discord.Member, actions: list, question: str = "") -> list[str]:
         """Exécute les actions demandées. Les droits sont revérifiés ici (on ne se fie pas à l'IA)."""
         guild, problems = member.guild, []
         ch = self.bot.get_channel(CHANNEL_ID)
@@ -668,10 +721,11 @@ class AssistantVocal(commands.Cog):
                     if not _is_admin(member):
                         problems.append("pas admin")
                         continue
-                    target = guild.get_member(int(a.get("membre", 0)))
-                    if not target or not target.voice:
+                    cibles = [t for t in _resolve_members(guild, a.get("membre"), member) if t.voice]
+                    if not cibles:
                         problems.append("membre introuvable en vocal")
                         continue
+                    target = cibles[0]
                     etat = a.get("etat", True)
                     etat = etat if isinstance(etat, bool) else str(etat).lower() in ("true", "1", "oui")
                     if kind == "muet":
@@ -706,24 +760,32 @@ class AssistantVocal(commands.Cog):
                     if not _is_admin(member):
                         problems.append("pas admin")
                         continue
-                    target = guild.get_member(int(a.get("membre", 0)))
-                    if not target or not target.voice:
+                    cibles = [t for t in _resolve_members(guild, a.get("membre"), member) if t.voice]
+                    if not cibles:
                         problems.append("membre introuvable en vocal")
                         continue
                     if kind == "deconnecter":
-                        await target.move_to(None, reason=f"Assistant vocal, demandé par {member}")
-                        print(f"[VOIX] {member} : {target} déconnecté")
+                        for target in cibles:
+                            await target.move_to(None, reason=f"Assistant vocal, demandé par {member}")
+                            print(f"[VOIX] {member} : {target} déconnecté")
                         continue
-                    dest = guild.get_channel(int(a.get("salon", 0)))
+                    dest = _resolve_channel(guild, a.get("salon"))
+                    dit = _channel_in_text(guild, question) if question else None
+                    if dit and dit != dest:  # l'IA s'est trompée d'id : le salon prononcé fait foi
+                        print(f"[VOIX] salon corrigé : {getattr(dest, 'name', None)} -> {dit.name} (dit dans la phrase)")
+                        dest = dit
                     if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)):
                         problems.append("salon introuvable")
                         continue
                     manege = self.bot.get_cog("ManegeCog")
-                    if manege is not None:  # la garde de Central 46 laisse passer ce déplacement demandé par un admin
-                        manege._assistant_moves.add((guild.id, target.id))
-                        asyncio.get_running_loop().call_later(15, manege._assistant_moves.discard, (guild.id, target.id))
-                    await target.move_to(dest, reason=f"Assistant vocal, demandé par {member}")
-                    print(f"[VOIX] {member} : {target} déplacé dans {dest.name}")
+                    for target in cibles:
+                        if target.voice and target.voice.channel == dest:
+                            continue
+                        if manege is not None:  # la garde de Central 46 laisse passer ce déplacement demandé par un admin
+                            manege._assistant_moves.add((guild.id, target.id))
+                            asyncio.get_running_loop().call_later(15, manege._assistant_moves.discard, (guild.id, target.id))
+                        await target.move_to(dest, reason=f"Assistant vocal, demandé par {member}")
+                        print(f"[VOIX] {member} : {target} déplacé dans {dest.name}")
                 elif kind == "musique":
                     if not vc or not vc.is_connected():
                         problems.append("pas connecté")
@@ -983,7 +1045,7 @@ class AssistantVocal(commands.Cog):
                 return  # la phrase ne lui était pas adressée : il se tait
             if actions and member:
                 print(f"[VOIX] actions : {actions}")
-                problems = await self._run_actions(member, actions)
+                problems = await self._run_actions(member, actions, question)
                 if problems:
                     answer = (answer + " " if answer else "") + "Par contre j'ai pas réussi : " + ", ".join(problems) + "."
             if not answer:
