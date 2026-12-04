@@ -57,6 +57,9 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 # joignable depuis la VM par un tunnel SSH inverse. Seulement quand le PC est allumé.
 LOCAL_TTS_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:5055/tts")
 STT_MODEL = "whisper-large-v3"  # le modèle complet : plus juste que la version turbo, Groq reste rapide
+# Groq limite chaque modèle de transcription à 20 phrases/minute : quand le premier sature, on passe au second
+# (quota séparé). Si les deux saturent, la phrase est ignorée sans rien dire.
+STT_MODELS = (STT_MODEL, "whisper-large-v3-turbo")
 # Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
 STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
              "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
@@ -214,6 +217,10 @@ if voice_recv is not None:
             pass
 
 
+class _SttBusy(Exception):
+    """Les deux modèles de transcription sont saturés (quota par minute de Groq)."""
+
+
 class AssistantVocal(commands.Cog):
 
     def __init__(self, bot):
@@ -230,6 +237,8 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
+        self._stt_until: dict[str, float] = {}  # modèle de transcription -> saturé jusqu'à
+        self._stt_busy_log = 0.0
         self._pumps: set[asyncio.Task] = set()  # flux fish.audio en cours
         self._fish_last = 0.0  # dernière requête fish.audio (la voix « refroidit » après une pause)
 
@@ -337,21 +346,33 @@ class AssistantVocal(commands.Cog):
         keys = ai.groq_keys()
         if not keys:
             raise RuntimeError("GROQ_API_KEY manquante")
-        form = aiohttp.FormData()
-        form.add_field("file", wav, filename="voix.wav", content_type="audio/wav")
-        form.add_field("model", STT_MODEL)
-        form.add_field("language", "fr")
-        form.add_field("prompt", self._stt_prompt()[:800])
-        form.add_field("temperature", "0")
-        form.add_field("response_format", "json")
+        prompt = self._stt_prompt()[:800]
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                              data=form, headers={"Authorization": f"Bearer {keys[0]}"}) as r:
-                body = await r.json(content_type=None)
-                if r.status != 200:
-                    raise RuntimeError(f"STT HTTP {r.status}: {str(body)[:200]}")
-                return (body.get("text") or "").strip()
+            for model in STT_MODELS:
+                if time.monotonic() < self._stt_until.get(model, 0):
+                    continue
+                form = aiohttp.FormData()
+                form.add_field("file", wav, filename="voix.wav", content_type="audio/wav")
+                form.add_field("model", model)
+                form.add_field("language", "fr")
+                form.add_field("prompt", prompt)
+                form.add_field("temperature", "0")
+                form.add_field("response_format", "json")
+                async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                                  data=form, headers={"Authorization": f"Bearer {keys[0]}"}) as r:
+                    body = await r.json(content_type=None)
+                    if r.status == 429:  # quota par minute atteint : ce modèle est mis de côté le temps indiqué
+                        try:
+                            wait = float(r.headers.get("retry-after") or 20)
+                        except ValueError:
+                            wait = 20.0
+                        self._stt_until[model] = time.monotonic() + min(max(wait, 2.0), 120.0)
+                        continue
+                    if r.status != 200:
+                        raise RuntimeError(f"STT HTTP {r.status}: {str(body)[:200]}")
+                    return (body.get("text") or "").strip()
+        raise _SttBusy()
 
     async def _local_tts(self, text: str, path: str) -> bool:
         try:
@@ -713,7 +734,16 @@ class AssistantVocal(commands.Cog):
         self._busy.add(user.id)
         try:
             t0 = time.monotonic()
-            text = await self._transcribe(_to_wav_16k_mono(pcm))
+            try:
+                text = await self._transcribe(_to_wav_16k_mono(pcm))
+            except _SttBusy:
+                if time.monotonic() - self._stt_busy_log > 60:
+                    self._stt_busy_log = time.monotonic()
+                    print("[VOIX] transcription saturée (quota Groq par minute) : phrases ignorées un moment")
+                return
+            except Exception as e:  # on ne sait pas si on lui parlait : pas d'excuse à voix haute
+                print(f"[VOIX] transcription impossible : {type(e).__name__}: {str(e)[:160]}")
+                return
             t_stt = time.monotonic() - t0
             m = WAKE.match(text)
             if m:
