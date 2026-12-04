@@ -1131,9 +1131,9 @@ class AssistantVocal(commands.Cog):
                 actions = [actions]
             if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
                 retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd", "retirer_role", "ajouter_role", "aller_dire")]
-                if retirees:
+                if retirees:  # sans le mot-clé : il se tait (ni action, ni réponse, ni message à répéter)
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
-                    answer = "Pour ça, redis-le en commençant par Brams Score."
+                    return
                 actions = [a for a in actions if a not in retirees]
             if not answer and not actions and (suite or not au_debut):
                 return  # la phrase ne lui était pas adressée : il se tait
