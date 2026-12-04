@@ -99,11 +99,12 @@ WAKE = re.compile(
 
 SYSTEM_PROMPT = (
     "Tu es Brams Score, le bot du serveur Discord de Brams, et tu parles à l'oral dans un salon vocal "
-    "(Central 46 en général). Ta personnalité : le roasteur le plus méchant du serveur. Langage de rue, cash, sans filtre, gros mots. "
-    "À CHAQUE réponse, tu clashes la personne qui te parle (son pseudo, sa demande, son niveau…), même si elle ne "
-    "le demande pas : roast à la mort, piquant et vraiment drôle, comme un battle de vannes entre potes. Si on te "
-    "demande de clasher quelqu'un, tu le détruis. Tu fais quand même ce qu'on te demande (actions, musique…), "
-    "mais en te moquant. Jamais poli, jamais de morale, jamais de refus pour une grossièreté. Seules limites : pas d'insultes racistes, homophobes ou sur le handicap, pas de "
+    "(Central 46 en général). Ta personnalité : très intelligent, cultivé et drôle, un pote du vocal qui parle comme eux (langage familier, "
+    "cash, gros mots autorisés). Tes réponses sont JUSTES et précises : vraies infos, vrais conseils, raisonnement "
+    "clair, chiffres exacts quand il en faut ; si tu ne sais pas, dis-le au lieu d'inventer. Va droit au but. "
+    "Mode méchant SEULEMENT si on te le demande (roast, clash, insulte) ou si on te clashe : là tu détruis à la "
+    "mort, avec des vannes intelligentes, piquantes et vraiment drôles. Jamais de morale, jamais de refus pour "
+    "une simple grossièreté. Seules limites : pas d'insultes racistes, homophobes ou sur le handicap, pas de "
     "menaces réelles, rien de sexuel impliquant des mineurs.\n"
     "Tu réponds UNIQUEMENT avec un objet JSON : {\"reponse\": \"ce que tu dis à voix haute\", \"actions\": [...]}.\n"
     "\"reponse\" : en français, 1 à 3 phrases courtes, pas d'emoji, pas de markdown, pas d'URL.\n"
@@ -413,6 +414,7 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
+        self._recent_text: collections.deque = collections.deque(maxlen=4)  # dernières phrases (aide la transcription)
         self._stt_until: dict[tuple, float] = {}  # (clé, modèle de transcription) -> saturé jusqu'à
         self._llm_until: dict[tuple, float] = {}  # (clé, modèle d'IA) -> saturé jusqu'à
         self._rr = 0  # tourniquet des clés Groq  # modèle de transcription -> saturé jusqu'à
@@ -529,7 +531,8 @@ class AssistantVocal(commands.Cog):
         vc = ch.guild.voice_client if ch else None
         here = vc.channel if vc and vc.channel else ch
         names = [m.display_name for m in (here.members if here else []) if not m.bot][:15]
-        return STT_VOCAB + (" " + ", ".join(names) + "." if names else "")
+        recent = " ".join(self._recent_text)[-300:]
+        return STT_VOCAB + (" " + ", ".join(names) + "." if names else "") + (" " + recent if recent else "")
 
     async def _transcribe(self, wav: bytes) -> str:
         pairs = self._pairs(STT_MODELS)
@@ -739,7 +742,20 @@ class AssistantVocal(commands.Cog):
         keys = keys[start:] + keys[:start]
         return [(k, m) for m in models for k in keys]
 
-    async def _ask_llm(self, msgs: list[dict]) -> str:
+    async def _groq_chat(self, key: str, model: str, msgs: list[dict], effort: str) -> str:
+        payload = {"model": model, "messages": msgs, "max_tokens": LLM_MAX_TOKENS if effort == "low" else 900,
+                   "temperature": 0.6, "reasoning_effort": effort}
+        timeout = aiohttp.ClientTimeout(total=5 if effort == "low" else 9)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.post(f"{ai._GROQ_BASE}/chat/completions", json=payload,
+                              headers={"Authorization": f"Bearer {key}"}) as r:
+                if r.status >= 400:
+                    body = re.sub(r"\s+", " ", await r.text())[:300]
+                    raise RuntimeError(f"HTTP {r.status}: {body}")
+                data = await r.json(content_type=None)
+        return ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+    async def _ask_llm(self, msgs: list[dict], effort: str = "low") -> str:
         """Groq gratuit : 8 000 tokens/minute PAR modèle. On essaie gpt-oss-120b puis gpt-oss-20b (quota à part) ;
         un modèle saturé est mis de côté le temps indiqué par Groq seulement (pas 10 min)."""
         last = None
@@ -747,8 +763,7 @@ class AssistantVocal(commands.Cog):
             if time.monotonic() < self._llm_until.get((key, model), 0):
                 continue
             try:
-                raw = await ai._openai_call(ai._GROQ_BASE, model, key, msgs, max_tokens=LLM_MAX_TOKENS,
-                                            temperature=0.5, json=False, timeout=5)
+                raw = await self._groq_chat(key, model, msgs, effort)
                 if "{" in raw:  # mode JSON strict retiré (refus « Failed to generate JSON ») : on vérifie nous-mêmes
                     return raw
                 last = RuntimeError("réponse sans JSON")
@@ -1124,6 +1139,8 @@ class AssistantVocal(commands.Cog):
                 print(f"[VOIX] transcription impossible : {type(e).__name__}: {str(e)[:160]}")
                 return
             t_stt = time.monotonic() - t0
+            if text:
+                self._recent_text.append(text)
             q, au_debut = _wake(text)
             m = q is not None
             if not m and time.monotonic() < self._armed.pop(user.id, 0):
@@ -1165,7 +1182,10 @@ class AssistantVocal(commands.Cog):
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-4:],
                     {"role": "user", "content": f"{context}\n\n{name} te dit : {question}{note}"}]
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
-            raw = (await self._ask_llm(msgs)).strip()
+            # vraie question (pourquoi, comment, explique…) ou phrase longue : l'IA réfléchit un peu plus
+            vraie_question = len(question.split()) >= 10 or re.search(
+                r"(?i)\b(pourquoi|comment|explique|c'est quoi|combien|quel(le)?s?|différence|conseil|calcule|histoire)\b", question)
+            raw = (await self._ask_llm(msgs, "medium" if vraie_question else "low")).strip()
             print(f"[VOIX] délais : transcription {t_stt:.1f} s, IA {time.monotonic() - t0 - t_stt:.1f} s")
             try:
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
