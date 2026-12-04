@@ -44,7 +44,7 @@ AUTO_FOLLOW_IDS = {1094070545248694342, 1529571471205072936}
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
-END_SILENCE_S = 1.2      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+END_SILENCE_S = 1.0      # fin de phrase après ce silence (petites pauses en parlant tolérées)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
 MAX_UTTERANCE_S = 15.0
@@ -228,6 +228,8 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
+        self._pumps: set[asyncio.Task] = set()  # flux fish.audio en cours
+        self._fish_last = 0.0  # dernière requête fish.audio (la voix « refroidit » après une pause)
 
     async def cog_load(self) -> None:
         if voice_recv is None:
@@ -359,37 +361,104 @@ class AssistantVocal(commands.Cog):
         except Exception:
             return False  # PC éteint ou tunnel coupé : voix de secours
 
-    async def _fish_tts(self, text: str, path: str) -> bool:
+    async def _fish_warmup(self) -> None:
+        """Après une pause, fish.audio met ~3 s à recharger la voix (contre ~0,4 s à chaud). Dès qu'on entend
+        « Brams », une mini-requête (3 caractères, coût négligeable) la réveille pendant que l'IA réfléchit."""
+        key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
+        if not key or not voice or time.monotonic() - self._fish_last < 90:
+            return
+        self._fish_last = time.monotonic()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+                async with s.post(FISH_TTS_URL, json={"text": "Ok.", "reference_id": voice, "format": "mp3", "latency": "balanced"},
+                                  headers={"Authorization": f"Bearer {key}", "model": "s1"}) as r:
+                    await r.read()
+        except Exception:
+            pass
+
+    async def _fish_stream(self, text: str):
+        """Voix fish.audio EN FLUX : la lecture démarre dès les premiers octets reçus, sans attendre que toute
+        la phrase soit générée. Renvoie (source audio, fermeture) ou None (pas configuré / erreur)."""
         key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
         if not key or not voice:
-            return False
-        # fish.audio est payant au caractère : les phrases courtes (« Oui ? », « C'est fait. »…) sont gardées
-        import hashlib, shutil
+            return None
+        import hashlib
         cached = None
-        if len(text) <= 60:
+        if len(text) <= 60:  # payant au caractère : les phrases courtes (« Oui ? », « C'est fait. »…) sont gardées
             cache_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "tts")
             os.makedirs(cache_dir, exist_ok=True)
             cached = os.path.join(cache_dir, hashlib.sha1(f"{voice}|{text}".encode()).hexdigest() + ".mp3")
             if os.path.exists(cached):
-                shutil.copyfile(cached, path)
-                return True
+                return discord.FFmpegPCMAudio(cached, options="-vn"), (lambda: None)
+        t0 = time.monotonic()
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90, sock_connect=5, sock_read=20))
         try:
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout) as s:
-                async with s.post(FISH_TTS_URL,
-                                  json={"text": text, "reference_id": voice, "format": "mp3", "latency": "balanced"},
-                                  headers={"Authorization": f"Bearer {key}", "model": "s1"}) as r:
-                    if r.status != 200:
-                        print(f"[VOIX] fish.audio HTTP {r.status}: {(await r.text())[:200]}")
-                        return False
-                    with open(path, "wb") as f:
-                        f.write(await r.read())
-            if cached:
-                shutil.copyfile(path, cached)
-            return True
+            resp = await session.post(
+                FISH_TTS_URL,
+                json={"text": text, "reference_id": voice, "format": "mp3", "latency": "balanced", "chunk_length": 100},
+                headers={"Authorization": f"Bearer {key}", "model": "s1"})
+            if resp.status != 200:
+                print(f"[VOIX] fish.audio HTTP {resp.status}: {(await resp.text())[:200]}")
+                resp.release()
+                await session.close()
+                return None
+            first = await resp.content.readany()
+            if not first:
+                resp.release()
+                await session.close()
+                return None
         except Exception as e:
             print(f"[VOIX] fish.audio impossible : {type(e).__name__}: {e}")
-            return False
+            await session.close()
+            return None
+        print(f"[VOIX] fish.audio : premier son en {time.monotonic() - t0:.1f} s")
+        self._fish_last = time.monotonic()
+
+        r, w = os.pipe()
+        reader = os.fdopen(r, "rb", buffering=0)
+        src = discord.FFmpegPCMAudio(reader, pipe=True, options="-vn",
+                                     before_options="-f mp3 -probesize 32 -analyzeduration 0 -fflags nobuffer")
+        loop = asyncio.get_running_loop()
+
+        def write_all(data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(w, view):]
+
+        async def pump() -> None:
+            buf = bytearray(first) if cached else None
+            complete = False
+            try:
+                await loop.run_in_executor(None, write_all, first)
+                async for chunk in resp.content.iter_any():
+                    await loop.run_in_executor(None, write_all, chunk)
+                    if buf is not None:
+                        buf += chunk
+                complete = True
+            except OSError:
+                pass  # lecture arrêtée (déconnexion, son coupé)
+            except Exception as e:
+                print(f"[VOIX] flux fish.audio coupé : {type(e).__name__}: {e}")
+            finally:
+                try:
+                    os.close(w)
+                except OSError:
+                    pass
+                resp.release()
+                await session.close()
+            if complete and buf and cached:
+                with open(cached, "wb") as f:
+                    f.write(buf)
+
+        self._pumps.add(asyncio.create_task(pump()))
+        self._pumps = {t for t in self._pumps if not t.done()}
+
+        def close() -> None:
+            try:
+                reader.close()
+            except OSError:
+                pass
+        return src, close
 
     def _ensure_playing(self, vc) -> bool:
         if not vc.is_connected():
@@ -576,12 +645,17 @@ class AssistantVocal(commands.Cog):
         vc = ch.guild.voice_client if ch else None
         if not vc or not vc.is_connected():
             return
-        fd, path = tempfile.mkstemp(suffix=".mp3")
-        os.close(fd)
-        try:
-            if not await self._fish_tts(text, path) and not await self._local_tts(text, path):
+        path = None
+        stream = await self._fish_stream(text)
+        if stream:
+            src, close = stream
+        else:
+            fd, path = tempfile.mkstemp(suffix=".mp3")
+            os.close(fd)
+            if not await self._local_tts(text, path):
                 await edge_tts.Communicate(text, TTS_VOICE).save(path)
-            src = discord.FFmpegPCMAudio(path, options="-vn")
+            src, close = discord.FFmpegPCMAudio(path, options="-vn"), (lambda: None)
+        try:
             with self._mixer.lock:
                 self._mixer.speech.append(src)
             if not self._ensure_playing(vc):
@@ -591,15 +665,19 @@ class AssistantVocal(commands.Cog):
                     break
                 await asyncio.sleep(0.25)
         finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            close()
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     async def _handle(self, user, pcm: bytes) -> None:
         self._busy.add(user.id)
         try:
+            t0 = time.monotonic()
             text = await self._transcribe(_to_wav_16k_mono(pcm))
+            t_stt = time.monotonic() - t0
             m = WAKE.match(text)
             if m:
                 question = text[m.end():].strip()
@@ -609,6 +687,7 @@ class AssistantVocal(commands.Cog):
                     return
             else:
                 return
+            asyncio.create_task(self._fish_warmup())  # la voix se prépare pendant que l'IA réfléchit
             name = getattr(user, "display_name", user.name)
             print(f"[VOIX] {name} : {text}{'' if m else ' (suite)'}")
             if not question:
@@ -623,6 +702,7 @@ class AssistantVocal(commands.Cog):
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
             raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=30,
                                      attempt_timeout=8, prefer="groq", json=True)).strip()
+            print(f"[VOIX] délais : transcription {t_stt:.1f} s, IA {time.monotonic() - t0 - t_stt:.1f} s")
             try:
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
             except ValueError:
