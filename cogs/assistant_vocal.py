@@ -48,7 +48,8 @@ OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
 END_SILENCE_S = 0.6      # fin de phrase après ce silence (au plus court sans couper les phrases)
 DEBUG_STATS_S = 600      # stats du déchiffrement DAVE toutes les 10 min
-FISH_KEEPWARM_S = 45     # tant que quelqu'un est avec le bot, la voix fish.audio est gardée « chaude » (0,4 s au lieu de 4-6 s)
+FISH_KEEPWARM_S = 45     # voix fish.audio gardée « chaude » (0,4 s au lieu de 4-6 s)…
+FISH_KEEPWARM_WINDOW_S = 180  # …seulement pendant 3 min après une vraie demande (coût : quelques requêtes par conversation)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
 # Durée de VOIX (pas de silence) minimale pour envoyer une phrase à la transcription : les « ouais », « mdr »
@@ -139,18 +140,28 @@ class _Mixer(discord.AudioSource):
         self.lock = threading.Lock()
 
     def read(self) -> bytes:
+        # Les lectures ffmpeg peuvent bloquer (flux fish.audio qui attend ses données) : elles se font HORS du
+        # verrou, sinon une coroutine qui prend le verrou figerait toute la boucle asyncio.
         with self.lock:
-            m = self.music.read() if self.music else b""
-            if self.music and not m:
-                self.music.cleanup()
-                self.music, self.music_title = None, ""
-            sp = b""
-            while self.speech and not sp:
-                sp = self.speech[0].read()
-                if not sp:
-                    self.speech.popleft().cleanup()
-            if not m and not sp:
-                return b""  # plus rien : la lecture s'arrête, relancée au prochain son
+            music = self.music
+            src = self.speech[0] if self.speech else None
+        m = music.read() if music else b""
+        if music and not m:
+            with self.lock:
+                if self.music is music:
+                    self.music, self.music_title = None, ""
+            music.cleanup()
+        sp = b""
+        while src is not None:
+            sp = src.read()
+            if sp:
+                break
+            with self.lock:
+                if self.speech and self.speech[0] is src:
+                    self.speech.popleft()
+                src = self.speech[0] if self.speech else None
+        if not m and not sp:
+            return b""  # plus rien : la lecture s'arrête, relancée au prochain son
         m = m.ljust(3840, b"\x00")[:3840] if m else SILENT_FRAME
         sp = sp.ljust(3840, b"\x00")[:3840] if sp else SILENT_FRAME
         duck = 0.25 if sp is not SILENT_FRAME else 1.0
@@ -161,9 +172,9 @@ class _Mixer(discord.AudioSource):
 
     def stop_music(self) -> None:
         with self.lock:
-            if self.music:
-                self.music.cleanup()
-            self.music, self.music_title = None, ""
+            music, self.music, self.music_title = self.music, None, ""
+        if music:
+            music.cleanup()
 
     def cleanup(self) -> None:
         """Appelé par discord.py à CHAQUE arrêt de lecture (même quand il n'y a juste plus rien à jouer) : on ne
@@ -182,10 +193,9 @@ class _Mixer(discord.AudioSource):
 
 
 def _is_admin(member: discord.Member) -> bool:
-    """Admin du serveur, ou déplaceur autorisé de Central 46 (Freydiss, Hakuji, rôle Division 0)."""
-    from cogs import manege
-    return (member.guild_permissions.administrator or member.id in manege.GUARD_MOVER_IDS
-            or any(r.id in manege.GUARD_MOVER_ROLES for r in member.roles))
+    """Déplacer / déconnecter / mute / sourdine par la voix : vrais admins du serveur (permission Administrateur)
+    et les 2 comptes de Freydiss. La Division 0 et les déplaceurs de Central 46 n'y ont PAS droit."""
+    return member.guild_permissions.administrator or member.id in AUTO_FOLLOW_IDS
 
 
 def _rms(pcm: bytes) -> float:
@@ -281,7 +291,8 @@ class AssistantVocal(commands.Cog):
         self._stt_until: dict[str, float] = {}  # modèle de transcription -> saturé jusqu'à
         self._stt_busy_log = 0.0
         self._pumps: set[asyncio.Task] = set()  # flux fish.audio en cours
-        self._fish_last = 0.0  # dernière requête fish.audio (la voix « refroidit » après une pause)
+        self._fish_last = 0.0
+        self._last_request = 0.0  # dernière vraie demande (« Brams Score… ») : borne le maintien au chaud  # dernière requête fish.audio (la voix « refroidit » après une pause)
 
     async def cog_load(self) -> None:
         if voice_recv is None:
@@ -447,7 +458,8 @@ class AssistantVocal(commands.Cog):
             try:
                 ch = self.bot.get_channel(CHANNEL_ID)
                 vc = ch.guild.voice_client if ch else None
-                if vc and vc.is_connected() and any(not m.bot for m in vc.channel.members):
+                recent = time.monotonic() - self._last_request < FISH_KEEPWARM_WINDOW_S
+                if recent and vc and vc.is_connected() and any(not m.bot for m in vc.channel.members):
                     await self._fish_warmup(min_gap=FISH_KEEPWARM_S)
             except Exception:
                 pass
@@ -507,8 +519,16 @@ class AssistantVocal(commands.Cog):
 
         r, w = os.pipe()
         reader = os.fdopen(r, "rb", buffering=0)
-        src = discord.FFmpegPCMAudio(reader, pipe=True, options="-vn",
-                                     before_options="-f mp3 -probesize 32 -analyzeduration 0 -fflags nobuffer")
+        try:
+            src = discord.FFmpegPCMAudio(reader, pipe=True, options="-vn",
+                                         before_options="-f mp3 -probesize 32 -analyzeduration 0 -fflags nobuffer")
+        except Exception as e:  # ffmpeg ne démarre pas : on libère tout
+            print(f"[VOIX] ffmpeg impossible : {type(e).__name__}: {e}")
+            reader.close()
+            os.close(w)
+            resp.release()
+            await session.close()
+            return None
         loop = asyncio.get_running_loop()
 
         def write_all(data: bytes) -> None:
@@ -683,6 +703,10 @@ class AssistantVocal(commands.Cog):
                 print(f"[VOIX] action {a} en échec : {type(e).__name__}: {e}")
         return problems
 
+    def _home(self, guild) -> bool:
+        ch = self.bot.get_channel(CHANNEL_ID)
+        return bool(ch and guild and guild.id == ch.guild.id)
+
     def busy_elsewhere(self, channel) -> bool:
         """Le bot est connecté dans un AUTRE salon où il y a du monde : on ne l'en arrache pas pour un son."""
         vc = channel.guild.voice_client
@@ -692,7 +716,7 @@ class AssistantVocal(commands.Cog):
     async def play_in(self, channel, source: discord.AudioSource, timeout: float = 30) -> bool:
         """Joue `source` dans `channel` via le mixeur, sans couper l'écoute (le bot y va si besoin, sauf s'il est
         en conversation ailleurs). Renvoie True si le son a été joué."""
-        if voice_recv is None or self.busy_elsewhere(channel):
+        if voice_recv is None or not self._home(channel.guild) or self.busy_elsewhere(channel):
             source.cleanup()
             return False
         vc = channel.guild.voice_client
@@ -718,11 +742,11 @@ class AssistantVocal(commands.Cog):
                     pass
             await asyncio.sleep(0.1)
         with self._mixer.lock:
-            if source in self._mixer.speech:
+            pas_joue = source in self._mixer.speech
+            if pas_joue:
                 self._mixer.speech.remove(source)
-                source.cleanup()
-                return False
-        return True
+        source.cleanup()
+        return not pas_joue
 
     async def _go_to(self, dest) -> None:
         """Le bot se rend dans `dest` (déplacement de sa connexion, l'écoute continue)."""
@@ -772,6 +796,9 @@ class AssistantVocal(commands.Cog):
     @app_commands.command(name="viens", description="🎙️ Le bot Brams Score vient dans ton salon vocal (tu peux ensuite lui parler : « Brams Score… »)")
     async def viens(self, interaction: discord.Interaction):
         voice = getattr(interaction.user, "voice", None)
+        if not self._home(interaction.guild):
+            await interaction.response.send_message("L'assistant vocal n'est disponible que sur le serveur de Brams.", ephemeral=True)
+            return
         if not voice or not voice.channel:
             await interaction.response.send_message("Rejoins d'abord un salon vocal.", ephemeral=True)
             return
@@ -817,9 +844,13 @@ class AssistantVocal(commands.Cog):
         else:
             fd, path = tempfile.mkstemp(suffix=".mp3")
             os.close(fd)
-            if not await self._local_tts(text, path):
-                await edge_tts.Communicate(text, TTS_VOICE).save(path)
-            src, close = discord.FFmpegPCMAudio(path, options="-vn"), (lambda: None)
+            try:
+                if not await self._local_tts(text, path):
+                    await edge_tts.Communicate(text, TTS_VOICE).save(path)
+                src, close = discord.FFmpegPCMAudio(path, options="-vn"), (lambda: None)
+            except Exception:
+                os.remove(path)
+                raise
         try:
             with self._mixer.lock:
                 self._mixer.speech.append(src)
@@ -836,6 +867,7 @@ class AssistantVocal(commands.Cog):
             with self._mixer.lock:  # pas jouée (déconnexion…) : on la retire
                 if src in self._mixer.speech:
                     self._mixer.speech.remove(src)
+            src.cleanup()  # arrête ffmpeg dans tous les cas
         finally:
             close()
             if path:
@@ -871,6 +903,7 @@ class AssistantVocal(commands.Cog):
                     return
             else:
                 return
+            self._last_request = time.monotonic()
             asyncio.create_task(self._fish_warmup())  # la voix se prépare pendant que l'IA réfléchit
             name = getattr(user, "display_name", user.name)
             print(f"[VOIX] {name} : {text}{'' if m else ' (suite)'}")
