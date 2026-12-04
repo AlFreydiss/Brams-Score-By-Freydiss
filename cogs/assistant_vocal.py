@@ -80,6 +80,7 @@ STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonk
 # Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams Score » pendant ce
 # délai (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams Score… ».
 FOLLOWUP_S = 20
+ARMED_S = 10  # après « Brams Score » seul (réponse « Oui ? »), la phrase suivante compte comme un ordre complet
 # Phrases que Whisper invente sur du bruit ou du silence : jamais prises pour une demande.
 _HALLUCINATIONS = {"merci", "merci.", "merci d'avoir regardé", "merci d'avoir regardé !", "sous-titres réalisés par la communauté d'amara.org",
                    "sous-titrage st' 501", "...", "musique", "♪", "bonjour", "au revoir"}
@@ -398,6 +399,7 @@ class AssistantVocal(commands.Cog):
         self._busy: set[int] = set()          # membres dont la demande est en cours
         self._preroll: dict[int, collections.deque] = {}  # dernières trames calmes de chacun (début de phrase)
         self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
+        self._armed: dict[int, float] = {}  # membre -> a dit « Brams Score » seul : sa phrase suivante est un ordre
         self._follow: tuple[int, int] | None = None  # (guild, membre) que le bot suit de salon en salon
         self._auto = False  # suivi automatique de Freydiss : désactivé (il préfère /viens)
         self._move_lock = asyncio.Lock()  # un seul déplacement du bot à la fois (/viens, suivi, reconnexion)
@@ -1118,6 +1120,9 @@ class AssistantVocal(commands.Cog):
             t_stt = time.monotonic() - t0
             q, au_debut = _wake(text)
             m = q is not None
+            if not m and time.monotonic() < self._armed.pop(user.id, 0):
+                # « Brams Score. » seul puis la demande juste après : c'est un vrai ordre (pas une simple suite)
+                q, au_debut, m = text.strip(), True, True
             if not m and re.search(r"(?i)\b(bra|bre)h?m|scor", text[:40]):
                 print(f"[VOIX] presque le mot-clé : {text[:50]}")
             if m:
@@ -1135,7 +1140,9 @@ class AssistantVocal(commands.Cog):
             name = getattr(user, "display_name", user.name)
             print(f"[VOIX] {name} : {text}{'' if m else ' (suite)'}")
             if not question:
+                self._armed[user.id] = time.monotonic() + ARMED_S
                 await self._speak("Oui ?")
+                self._armed[user.id] = time.monotonic() + ARMED_S  # compté depuis la fin du « Oui ? »
                 self._followup[user.id] = time.monotonic() + FOLLOWUP_S
                 return
             if m and au_debut:  # réaction immédiate (son en cache) pendant que l'IA prépare la vraie réponse
