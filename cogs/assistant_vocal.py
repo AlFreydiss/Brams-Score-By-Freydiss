@@ -478,10 +478,6 @@ class AssistantVocal(commands.Cog):
                 if (isinstance(vc, voice_recv.VoiceRecvClient) and vc.is_connected()
                         and not vc.is_listening()):
                     self._start_listening(vc)
-                    # (re)connexion : on rejoint tout de suite la personne suivie si elle est déjà en vocal ailleurs
-                    target = self._follow_target(ch.guild)
-                    if target and target.voice and target.voice.channel and target.voice.channel != vc.channel:
-                        await self._go_to(target.voice.channel)
                 if time.monotonic() - last_stats > DEBUG_STATS_S and any(self._stats.values()):
                     print(f"[VOIX] paquets DAVE : {self._stats}")
                     self._stats.update(ok=0, fail=0, nouid=0)
@@ -1175,7 +1171,7 @@ class AssistantVocal(commands.Cog):
                 data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
             except ValueError:
                 data = {"reponse": raw, "actions": []}
-            answer = str(data.get("reponse") or "").strip()
+            answer = str(data.get("reponse") or data.get("réponse") or data.get("response") or data.get("text") or "").strip()
             actions = data.get("actions") or []
             later: list = []
             if not isinstance(actions, list):
@@ -1194,7 +1190,7 @@ class AssistantVocal(commands.Cog):
                 if problems:
                     answer = (answer + " " if answer else "") + "Par contre j'ai pas réussi : " + ", ".join(problems) + "."
             if not answer:
-                answer = "C'est fait." if actions else "J'ai pas de réponse là, redemande-moi."
+                answer = "C'est fait." if actions else "Articule frère, j'ai rien capté."
             answer = re.sub(r"[*_`#>{}\[\]]", "", answer)[:600]
             self._history += [{"role": "user", "content": f"{name} te dit : {question}"},
                               {"role": "assistant", "content": answer}]
