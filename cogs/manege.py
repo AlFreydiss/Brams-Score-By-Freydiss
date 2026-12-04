@@ -150,7 +150,9 @@ class ManegeCog(commands.Cog):
                 if isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
                     lock = getattr(self.bot, "_entry_sound_locks", {}).get(ch.guild.id)
                     vc = ch.guild.voice_client
-                    if not (lock and lock.locked()) and not (vc and vc.is_playing()):
+                    assistant = self.bot.get_cog("AssistantVocal")
+                    moving = assistant is not None and assistant._move_lock.locked()  # déplacement en cours : on ne touche à rien
+                    if not moving and not (lock and lock.locked()) and not (vc and vc.is_playing()):
                         if vc is None or not vc.is_connected():
                             if vc:
                                 await vc.disconnect(force=True)
