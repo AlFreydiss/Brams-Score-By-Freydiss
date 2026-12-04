@@ -107,9 +107,12 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"venir\", \"salon\": <id>} : TOI (le bot) tu vas dans ce salon ; sans salon = celui du demandeur\n"
     "- {\"type\": \"suivre\", \"membre\": <id>} : TOI tu suis ce membre de salon en salon (par défaut le demandeur)\n"
     "- {\"type\": \"arreter_suivre\"} : tu arrêtes de suivre quelqu'un\n"
+    "- {\"type\": \"retirer_role\", \"membre\": <id ou \"tous\">, \"role\": \"nom du rôle\" ou \"tous\"} : enlever un rôle "
+    "(\"tous\" = tous ses rôles) (ADMIN seulement)\n"
+    "- {\"type\": \"ajouter_role\", \"membre\": <id ou \"tous\">, \"role\": \"nom du rôle\"} : donner un rôle (ADMIN seulement)\n"
     "Utilise uniquement les identifiants des listes fournies (membres en vocal, salons). Les noms entendus sont "
     "transcrits à l'oral, donc approximatifs : prends le plus proche. « Ici » ou « avec moi » = le salon du demandeur. "
-    "Si le demandeur n'est pas admin et demande de déplacer, déconnecter, rendre muet ou sourd quelqu'un, refuse gentiment, sans action. "
+    "Si le demandeur n'est pas admin et demande de déplacer, déconnecter, rendre muet ou sourd quelqu'un, ou de toucher aux rôles, refuse gentiment, sans action. "
     "Si tu ne trouves pas le membre ou le salon, dis-le, sans action."
 )
 SILENT_FRAME = b"\x00" * 3840  # 20 ms de PCM 48 kHz stéréo 16 bits
@@ -252,6 +255,22 @@ def _resolve_members(guild, val, requester) -> list:
     if best and max(_sim(_key(best.display_name), k), _sim(_key(best.name), k)) >= 0.6:
         return [best]
     return []
+
+
+def _resolve_role(guild, val):
+    """Rôle par id ou par nom approximatif (emojis ignorés)."""
+    try:
+        r = guild.get_role(int(val))
+        if r:
+            return r
+    except (TypeError, ValueError):
+        pass
+    k = _key(str(val or ""))
+    if not k:
+        return None
+    roles = [r for r in guild.roles if not r.is_default()]
+    best = max(roles, key=lambda r: _sim(_key(_clean_name(r.name)), k), default=None)
+    return best if best and _sim(_key(_clean_name(best.name)), k) >= 0.6 else None
 
 
 def _rms(pcm: bytes) -> float:
@@ -717,6 +736,35 @@ class AssistantVocal(commands.Cog):
                 continue
             kind = a.get("type")
             try:
+                if kind in ("retirer_role", "ajouter_role"):
+                    if not _is_admin(member):
+                        problems.append("pas admin")
+                        continue
+                    cibles = _resolve_members(guild, a.get("membre"), member)
+                    if not cibles:
+                        problems.append("membre introuvable")
+                        continue
+                    me = guild.me
+                    for target in cibles:
+                        if kind == "retirer_role" and str(a.get("role", "")).lower() in ("tous", "all", "tout"):
+                            roles = [r for r in target.roles if not r.is_default() and not r.managed and r < me.top_role]
+                        else:
+                            r = _resolve_role(guild, a.get("role"))
+                            if not r:
+                                problems.append("rôle introuvable")
+                                break
+                            if r.managed or r >= me.top_role:
+                                problems.append(f"le rôle {_clean_name(r.name)} est au-dessus du mien")
+                                break
+                            roles = [r] if (r in target.roles) == (kind == "retirer_role") else []
+                        if not roles:
+                            continue
+                        if kind == "retirer_role":
+                            await target.remove_roles(*roles, reason=f"Assistant vocal, demandé par {member}")
+                        else:
+                            await target.add_roles(*roles, reason=f"Assistant vocal, demandé par {member}")
+                        print(f"[VOIX] {member} : {kind} {[x.name for x in roles]} pour {target}")
+                    continue
                 if kind in ("muet", "sourd"):
                     if not _is_admin(member):
                         problems.append("pas admin")
@@ -1036,7 +1084,7 @@ class AssistantVocal(commands.Cog):
             if not isinstance(actions, list):
                 actions = [actions]
             if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
-                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd")]
+                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd", "retirer_role", "ajouter_role")]
                 if retirees:
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
                     answer = "Pour ça, redis-le en commençant par Brams Score."
