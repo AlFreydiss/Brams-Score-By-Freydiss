@@ -48,6 +48,9 @@ TTS_VOICE = "fr-FR-HenriNeural"  # secours si fish.audio n'est pas configuré
 # Même voix que les sons d'arrivée de Central 46 (faits sur fish.audio) : FISH_API_KEY et
 # FISH_VOICE_ID (l'identifiant du modèle de voix, fish.audio/m/<id>) dans le .env de la VM.
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
+# Secours gratuit : la même voix clonée par le PC de Freydiss (F:/outils/voix-bot, Chatterbox sur la RTX),
+# joignable depuis la VM par un tunnel SSH inverse. Seulement quand le PC est allumé.
+LOCAL_TTS_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:5055/tts")
 STT_MODEL = "whisper-large-v3-turbo"
 
 # « Brams », tel que Whisper peut l'écrire, en début de phrase (après un éventuel « hey », « ok »…).
@@ -303,6 +306,20 @@ class AssistantVocal(commands.Cog):
                     raise RuntimeError(f"STT HTTP {r.status}: {str(body)[:200]}")
                 return (body.get("text") or "").strip()
 
+    async def _local_tts(self, text: str, path: str) -> bool:
+        try:
+            timeout = aiohttp.ClientTimeout(total=25, connect=2)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.post(LOCAL_TTS_URL, json={"text": text}) as r:
+                    if r.status != 200:
+                        print(f"[VOIX] voix locale HTTP {r.status}")
+                        return False
+                    with open(path, "wb") as f:
+                        f.write(await r.read())
+            return True
+        except Exception:
+            return False  # PC éteint ou tunnel coupé : voix de secours
+
     async def _fish_tts(self, text: str, path: str) -> bool:
         key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
         if not key or not voice:
@@ -438,7 +455,7 @@ class AssistantVocal(commands.Cog):
         fd, path = tempfile.mkstemp(suffix=".mp3")
         os.close(fd)
         try:
-            if not await self._fish_tts(text, path):
+            if not await self._fish_tts(text, path) and not await self._local_tts(text, path):
                 await edge_tts.Communicate(text, TTS_VOICE).save(path)
             src = discord.FFmpegPCMAudio(path, options="-vn")
             with self._mixer.lock:
