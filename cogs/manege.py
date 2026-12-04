@@ -56,7 +56,7 @@ ARRIVAL_SOUND = os.path.join(_SOUNDS_DIR, "central46_clochard.mp3")
 # de la VM, hors git) pour que la ronde de vérification ne les sorte pas, même après un redémarrage du bot.
 _ADMIS_PATH = os.path.join(os.path.dirname(_SOUNDS_DIR), "central46_admis.json")
 CAMP_CHANNEL_ID = 1554871712137347164  # le bot reste connecté ici en permanence (farm vocal)
-CAMP_CHECK_S = 60  # vérifie qu'il y est toujours (il en sort pour jouer un son ailleurs, puis y revient)
+CAMP_CHECK_S = 10  # vérifie toutes les 10 s qu'il est bien connecté (retour rapide après une déconnexion)
 GREET_COOLDOWN_S = 120  # « Salam aleykoum <pseudo> » au plus une fois toutes les 2 min par membre
 GUARD_SWEEP_S = 30  # ronde : sort toute personne présente sans autorisation (rattrape les arrivées ratées)
 _BLAZE_SOUNDS  = [os.path.join(_SOUNDS_DIR, f"central46_blaze_{i}.mp3") for i in range(1, 5)]
