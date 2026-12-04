@@ -61,7 +61,7 @@ _HALLUCINATIONS = {"merci", "merci.", "merci d'avoir regardé", "merci d'avoir r
 
 # « Brams », tel que Whisper peut l'écrire, en début de phrase (après un éventuel « hey », « ok »…).
 WAKE = re.compile(
-    r"^\W*(?:(?:hey|eh|é|ok|okay|oh|yo|dis|allô|allo)\W+)?(?:brams?|brahms?|bram'?s|bramz|brahm'?s|brème|brem)\b[\s,.!?:;-]*",
+    r"^\W*(?:(?:hey|eh|é|ok|okay|oh|yo|dis|allô|allo)\W+)?(?:brams?|brahms?|bram'?s|bramz|brahm'?s|brème|brem)\b(?:\W+score\b)?[\s,.!?:;-]*",
     re.IGNORECASE,
 )
 
