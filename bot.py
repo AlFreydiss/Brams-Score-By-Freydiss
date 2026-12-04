@@ -8115,7 +8115,7 @@ async def setup_hook():
         return
     _COMMANDS_SYNCED = True
     # Chargement des cogs
-    for ext in ("cogs.profiles", "cogs.banque", "cogs.bank", "cogs.info", "cogs.ai_extra", "cogs.annonces", "cogs.manege"):
+    for ext in ("cogs.profiles", "cogs.banque", "cogs.bank", "cogs.info", "cogs.ai_extra", "cogs.annonces", "cogs.manege", "cogs.assistant_vocal"):
         try:
             await bot.load_extension(ext)
             print(f"[COG] {ext} chargé ✅")

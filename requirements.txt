@@ -7,3 +7,6 @@ psycopg2-binary
 tzdata
 # discord.py 2.7.1 est écrit pour davey 0.1 : avec davey 0.2 le bot n'a jamais de clé de chiffrement vocal (sons inaudibles)
 davey<0.2
+# assistant vocal de Central 46 : écoute du vocal + voix de synthèse
+discord-ext-voice-recv==0.5.2a179
+edge-tts==7.4.2

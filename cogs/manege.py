@@ -7,6 +7,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+try:
+    from discord.ext import voice_recv  # écoute du vocal (assistant de Central 46)
+except Exception:
+    voice_recv = None
+
 # /manege : fait défiler un membre dans tous les salons vocaux (AFK et
 # conférences compris), de haut en bas, en boucle, jusqu'à /manege_stop. Réservé à OWNER_IDS.
 # Aucune pause entre deux déplacements : discord.py attend tout seul quand
@@ -133,7 +138,7 @@ class ManegeCog(commands.Cog):
             self._camper.cancel()
 
     async def _camp_loop(self) -> None:
-        """Garde le bot connecté dans Central 46 (sourd). Les sons d'arrivée le déconnectent puis le
+        """Garde le bot connecté dans Central 46. Les sons d'arrivée le déconnectent puis le
         reconnectent ailleurs : on attend qu'aucun son ne passe avant de le renvoyer au camp."""
         await self.bot.wait_until_ready()
         while True:
@@ -146,7 +151,11 @@ class ManegeCog(commands.Cog):
                         if vc is None or not vc.is_connected():
                             if vc:
                                 await vc.disconnect(force=True)
-                            await ch.connect(timeout=10, self_deaf=True)
+                            # pas sourd : l'assistant vocal (cogs/assistant_vocal.py) écoute le salon
+                            if voice_recv is not None:
+                                await ch.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
+                            else:
+                                await ch.connect(timeout=10, self_deaf=True)
                             print(f"[CAMP] connecté dans {ch.name}")
                         elif vc.channel != ch:
                             await vc.move_to(ch)
