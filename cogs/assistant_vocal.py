@@ -52,6 +52,12 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 # joignable depuis la VM par un tunnel SSH inverse. Seulement quand le PC est allumé.
 LOCAL_TTS_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:5055/tts")
 STT_MODEL = "whisper-large-v3-turbo"
+# Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams » pendant ce délai
+# (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams… ».
+FOLLOWUP_S = 20
+# Phrases que Whisper invente sur du bruit ou du silence : jamais prises pour une demande.
+_HALLUCINATIONS = {"merci", "merci.", "merci d'avoir regardé", "merci d'avoir regardé !", "sous-titres réalisés par la communauté d'amara.org",
+                   "sous-titrage st' 501", "...", "musique", "♪", "bonjour", "au revoir"}
 
 # « Brams », tel que Whisper peut l'écrire, en début de phrase (après un éventuel « hey », « ok »…).
 WAKE = re.compile(
@@ -196,6 +202,7 @@ class AssistantVocal(commands.Cog):
         self._lock = threading.Lock()
         self._utt: dict[int, dict] = {}       # user_id -> {buf, last_voice, user}
         self._busy: set[int] = set()          # membres dont la demande est en cours
+        self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
@@ -477,13 +484,19 @@ class AssistantVocal(commands.Cog):
         try:
             text = await self._transcribe(_to_wav_16k_mono(pcm))
             m = WAKE.match(text)
-            if not m:
+            if m:
+                question = text[m.end():].strip()
+            elif time.monotonic() < self._followup.get(user.id, 0):
+                question = text.strip()  # suite de la conversation, sans « Brams »
+                if len(question) < 3 or question.lower().strip(" .!?") in {h.strip(" .!?") for h in _HALLUCINATIONS}:
+                    return
+            else:
                 return
-            question = text[m.end():].strip()
             name = getattr(user, "display_name", user.name)
-            print(f"[VOIX] {name} : {text}")
+            print(f"[VOIX] {name} : {text}{'' if m else ' (suite)'}")
             if not question:
                 await self._speak("Oui ?")
+                self._followup[user.id] = time.monotonic() + FOLLOWUP_S
                 return
             ch = self.bot.get_channel(CHANNEL_ID)
             member = ch.guild.get_member(user.id) if ch else None
@@ -512,6 +525,7 @@ class AssistantVocal(commands.Cog):
             self._history = self._history[-8:]
             print(f"[VOIX] réponse : {answer}")
             await self._speak(answer)
+            self._followup[user.id] = time.monotonic() + FOLLOWUP_S
         except Exception as e:
             print(f"[VOIX] demande de {user} en échec : {type(e).__name__}: {e}")
             try:
