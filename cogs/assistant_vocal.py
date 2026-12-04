@@ -73,6 +73,7 @@ STT_MODELS = (STT_MODEL, "whisper-large-v3-turbo")
 # IA de la réponse : 2 modèles Groq à quotas séparés (8 000 tokens/min chacun en gratuit)
 LLM_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 LLM_MAX_TOKENS = 400
+DIVISION_0_ROLE_ID = 1502420669244248156  # rôle Division 0 : autorisé aux actions de modération par la voix
 # Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
 STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
              "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
@@ -207,9 +208,10 @@ class _Mixer(discord.AudioSource):
 
 
 def _is_admin(member: discord.Member) -> bool:
-    """Déplacer / déconnecter / mute / sourdine par la voix : vrais admins du serveur (permission Administrateur)
-    et les 2 comptes de Freydiss. La Division 0 et les déplaceurs de Central 46 n'y ont PAS droit."""
-    return member.guild_permissions.administrator or member.id in AUTO_FOLLOW_IDS
+    """Actions de modération par la voix (déplacer, déconnecter, mute, sourdine, rôles, messager) : vrais admins du
+    serveur (permission Administrateur), les 2 comptes de Freydiss et le rôle Division 0 (choix de Freydiss)."""
+    return (member.guild_permissions.administrator or member.id in AUTO_FOLLOW_IDS
+            or any(r.id == DIVISION_0_ROLE_ID for r in member.roles))
 
 
 def _clean_name(name: str) -> str:
