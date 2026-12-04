@@ -21,6 +21,11 @@ import time
 import wave
 
 import aiohttp
+import logging
+
+for _name in ("discord.ext.voice_recv.reader", "discord.ext.voice_recv.opus", "discord.ext.voice_recv.gateway",
+              "discord.ext.voice_recv.router", "discord.ext.voice_recv.voice_client"):
+    logging.getLogger(_name).setLevel(logging.CRITICAL)  # bruit audio sans gravité : ne remplit plus les logs
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -745,8 +750,12 @@ class AssistantVocal(commands.Cog):
             if time.monotonic() < self._llm_until.get((key, model), 0):
                 continue
             try:
-                return await ai._openai_call(ai._GROQ_BASE, model, key, msgs, max_tokens=LLM_MAX_TOKENS,
-                                             temperature=0.5, json=True, timeout=5)
+                raw = await ai._openai_call(ai._GROQ_BASE, model, key, msgs, max_tokens=LLM_MAX_TOKENS,
+                                            temperature=0.5, json=False, timeout=5)
+                if "{" in raw:  # mode JSON strict retiré (refus « Failed to generate JSON ») : on vérifie nous-mêmes
+                    return raw
+                last = RuntimeError("réponse sans JSON")
+                continue
             except Exception as e:
                 last = e
                 txt = str(e)
