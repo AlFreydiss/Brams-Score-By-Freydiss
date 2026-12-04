@@ -773,8 +773,11 @@ class AssistantVocal(commands.Cog):
             ch = self.bot.get_channel(CHANNEL_ID)
             member = ch.guild.get_member(user.id) if ch else None
             context = self._context(member) if member else ""
+            suite = not m  # phrase dite sans « Brams » (dans les 20 s de conversation)
+            note = ("\n(Phrase dite SANS t'appeler par ton nom : la personne parle peut-être à quelqu'un d'autre dans le "
+                    "vocal. Si ce n'est pas clairement pour toi, réponds {\"reponse\": \"\", \"actions\": []}.)") if suite else ""
             msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *self._history[-8:],
-                    {"role": "user", "content": f"{context}\n\n{name} te dit : {question}"}]
+                    {"role": "user", "content": f"{context}\n\n{name} te dit : {question}{note}"}]
             # Groq d'abord : Gemini met souvent plus de 10 s à répondre, trop lent pour de l'oral
             raw = (await ai.complete(msgs, max_tokens=800, temperature=0.5, deadline=30,
                                      attempt_timeout=8, prefer="groq", json=True)).strip()
@@ -785,9 +788,18 @@ class AssistantVocal(commands.Cog):
                 data = {"reponse": raw, "actions": []}
             answer = str(data.get("reponse") or "").strip()
             actions = data.get("actions") or []
+            if not isinstance(actions, list):
+                actions = [actions]
+            if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
+                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd")]
+                if retirees:
+                    print(f"[VOIX] actions ignorées (pas de « Brams ») : {retirees}")
+                actions = [a for a in actions if a not in retirees]
+            if not answer and not actions and suite:
+                return  # la phrase ne lui était pas adressée : il se tait
             if actions and member:
                 print(f"[VOIX] actions : {actions}")
-                problems = await self._run_actions(member, actions if isinstance(actions, list) else [actions])
+                problems = await self._run_actions(member, actions)
                 if problems:
                     answer = (answer + " " if answer else "") + "Par contre j'ai pas réussi : " + ", ".join(problems) + "."
             if not answer:
