@@ -40,7 +40,8 @@ except ImportError:
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
-END_SILENCE_S = 0.9      # fin de phrase après ce silence
+END_SILENCE_S = 1.2      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
 MAX_UTTERANCE_S = 15.0
 BYTES_PER_S = 48000 * 2 * 2  # PCM reçu : 48 kHz, stéréo, 16 bits
@@ -51,7 +52,10 @@ FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 # Secours gratuit : la même voix clonée par le PC de Freydiss (F:/outils/voix-bot, Chatterbox sur la RTX),
 # joignable depuis la VM par un tunnel SSH inverse. Seulement quand le PC est allumé.
 LOCAL_TTS_URL = os.environ.get("LOCAL_TTS_URL", "http://127.0.0.1:5055/tts")
-STT_MODEL = "whisper-large-v3-turbo"
+STT_MODEL = "whisper-large-v3"  # le modèle complet : plus juste que la version turbo, Groq reste rapide
+# Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
+STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
+             "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
 # Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams » pendant ce délai
 # (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams… ».
 FOLLOWUP_S = 20
@@ -166,14 +170,20 @@ def _rms(pcm: bytes) -> float:
 
 
 def _to_wav_16k_mono(pcm: bytes) -> bytes:
-    s = array.array("h", pcm)
-    mono = array.array("h", s[0::6])  # canal gauche, une trame sur 3 : 48 kHz -> 16 kHz
+    """48 kHz stéréo -> 16 kHz mono, avec filtrage (sans lui, la voix est déformée et Whisper comprend moins bien)."""
+    if audioop:
+        mono = audioop.tomono(pcm, 2, 0.5, 0.5)
+        data, _ = audioop.ratecv(mono, 2, 1, 48000, 16000, None)
+    else:
+        s = array.array("h", pcm)
+        data = array.array("h", ((s[i] + s[i + 1] + s[i + 2] + s[i + 3] + s[i + 4] + s[i + 5]) // 6
+                                 for i in range(0, len(s) - 5, 6))).tobytes()
     out = io.BytesIO()
     with wave.open(out, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(mono.tobytes())
+        w.writeframes(data)
     return out.getvalue()
 
 
@@ -202,6 +212,7 @@ class AssistantVocal(commands.Cog):
         self._lock = threading.Lock()
         self._utt: dict[int, dict] = {}       # user_id -> {buf, last_voice, user}
         self._busy: set[int] = set()          # membres dont la demande est en cours
+        self._preroll: dict[int, collections.deque] = {}  # dernières trames calmes de chacun (début de phrase)
         self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
@@ -272,9 +283,12 @@ class AssistantVocal(commands.Cog):
         with self._lock:
             st = self._utt.get(user.id)
             if st is None:
+                pre = self._preroll.setdefault(user.id, collections.deque(maxlen=PREROLL_FRAMES))
                 if not loud:
+                    pre.append(pcm)
                     return
-                st = self._utt[user.id] = {"buf": bytearray(), "last_voice": now, "user": user}
+                st = self._utt[user.id] = {"buf": bytearray(b"".join(pre)), "last_voice": now, "user": user}
+                pre.clear()
             st["buf"] += pcm
             if loud:
                 st["last_voice"] = now
@@ -294,6 +308,13 @@ class AssistantVocal(commands.Cog):
 
     # ── Demande -> réponse ───────────────────────────────────────────────────
 
+    def _stt_prompt(self) -> str:
+        ch = self.bot.get_channel(CHANNEL_ID)
+        vc = ch.guild.voice_client if ch else None
+        here = vc.channel if vc and vc.channel else ch
+        names = [m.display_name for m in (here.members if here else []) if not m.bot][:15]
+        return STT_VOCAB + (" " + ", ".join(names) + "." if names else "")
+
     async def _transcribe(self, wav: bytes) -> str:
         keys = ai.groq_keys()
         if not keys:
@@ -302,7 +323,8 @@ class AssistantVocal(commands.Cog):
         form.add_field("file", wav, filename="voix.wav", content_type="audio/wav")
         form.add_field("model", STT_MODEL)
         form.add_field("language", "fr")
-        form.add_field("prompt", "Brams, Brams Score.")
+        form.add_field("prompt", self._stt_prompt()[:800])
+        form.add_field("temperature", "0")
         form.add_field("response_format", "json")
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as s:
