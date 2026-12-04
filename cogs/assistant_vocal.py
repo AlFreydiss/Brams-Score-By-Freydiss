@@ -935,8 +935,10 @@ class AssistantVocal(commands.Cog):
                 question = q
             elif time.monotonic() < self._followup.get(user.id, 0):
                 question = text.strip()  # suite de la conversation, sans « Brams »
-                if len(question) < 3 or question.lower().strip(" .!?") in {h.strip(" .!?") for h in _HALLUCINATIONS}:
-                    return
+                low = question.lower().strip(" .!?")
+                if (len(question) < 3 or low in {h.strip(" .!?") for h in _HALLUCINATIONS}
+                        or re.search(r"sous-titr|amara\.org|merci d'avoir regardé|^\(?rires?\)?$", low)):
+                    return  # bruit transcrit en phrase inventée par Whisper
             else:
                 return
             self._last_request = time.monotonic()
