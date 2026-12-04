@@ -20,6 +20,7 @@ import wave
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 try:
@@ -80,9 +81,14 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"musique\", \"recherche\": \"titre artiste\"} : lancer une musique (YouTube)\n"
     "- {\"type\": \"stop_musique\"} : couper la musique\n"
     "- {\"type\": \"volume\", \"niveau\": 0-100} : volume de la musique\n"
+    "- {\"type\": \"muet\", \"membre\": <id>, \"etat\": true|false} : rendre muet / démuter un membre (ADMIN seulement)\n"
+    "- {\"type\": \"sourd\", \"membre\": <id>, \"etat\": true|false} : mettre en sourdine casque / l'enlever (ADMIN seulement)\n"
+    "- {\"type\": \"venir\", \"salon\": <id>} : TOI (le bot) tu vas dans ce salon ; sans salon = celui du demandeur\n"
+    "- {\"type\": \"suivre\", \"membre\": <id>} : TOI tu suis ce membre de salon en salon (par défaut le demandeur)\n"
+    "- {\"type\": \"arreter_suivre\"} : tu arrêtes de suivre quelqu'un\n"
     "Utilise uniquement les identifiants des listes fournies (membres en vocal, salons). Les noms entendus sont "
     "transcrits à l'oral, donc approximatifs : prends le plus proche. « Ici » ou « avec moi » = le salon du demandeur. "
-    "Si le demandeur n'est pas admin et demande de déplacer ou déconnecter quelqu'un, refuse gentiment, sans action. "
+    "Si le demandeur n'est pas admin et demande de déplacer, déconnecter, rendre muet ou sourd quelqu'un, refuse gentiment, sans action. "
     "Si tu ne trouves pas le membre ou le salon, dis-le, sans action."
 )
 SILENT_FRAME = b"\x00" * 3840  # 20 ms de PCM 48 kHz stéréo 16 bits
@@ -213,7 +219,8 @@ class AssistantVocal(commands.Cog):
         self._utt: dict[int, dict] = {}       # user_id -> {buf, last_voice, user}
         self._busy: set[int] = set()          # membres dont la demande est en cours
         self._preroll: dict[int, collections.deque] = {}  # dernières trames calmes de chacun (début de phrase)
-        self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
+        self._followup: dict[int, float] = {}
+        self._follow: tuple[int, int] | None = None  # (guild, membre) que le bot suit de salon en salon  # membre -> fin du délai pour enchaîner sans « Brams »
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
@@ -438,6 +445,39 @@ class AssistantVocal(commands.Cog):
                 continue
             kind = a.get("type")
             try:
+                if kind in ("muet", "sourd"):
+                    if not _is_admin(member):
+                        problems.append("pas admin")
+                        continue
+                    target = guild.get_member(int(a.get("membre", 0)))
+                    if not target or not target.voice:
+                        problems.append("membre introuvable en vocal")
+                        continue
+                    etat = a.get("etat", True)
+                    etat = etat if isinstance(etat, bool) else str(etat).lower() in ("true", "1", "oui")
+                    if kind == "muet":
+                        await target.edit(mute=etat, reason=f"Assistant vocal, demandé par {member}")
+                    else:
+                        await target.edit(deafen=etat, reason=f"Assistant vocal, demandé par {member}")
+                    print(f"[VOIX] {member} : {target} {kind}={etat}")
+                    continue
+                if kind == "venir":
+                    dest = guild.get_channel(int(a.get("salon") or 0)) or (member.voice.channel if member.voice else None)
+                    if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)):
+                        problems.append("salon introuvable")
+                        continue
+                    await self._go_to(dest)
+                    continue
+                if kind == "suivre":
+                    target = guild.get_member(int(a.get("membre") or member.id)) or member
+                    self._follow = (guild.id, target.id)
+                    if target.voice and target.voice.channel:
+                        await self._go_to(target.voice.channel)
+                    print(f"[VOIX] suit {target}")
+                    continue
+                if kind == "arreter_suivre":
+                    self._follow = None
+                    continue
                 if kind in ("deplacer", "deconnecter"):
                     if not _is_admin(member):
                         problems.append("pas admin")
@@ -474,6 +514,56 @@ class AssistantVocal(commands.Cog):
                 problems.append(f"{kind} : {type(e).__name__}")
                 print(f"[VOIX] action {a} en échec : {type(e).__name__}: {e}")
         return problems
+
+    async def _go_to(self, dest) -> None:
+        """Le bot se rend dans `dest` (déplacement de sa connexion, l'écoute continue)."""
+        vc = dest.guild.voice_client
+        if vc and vc.is_connected():
+            if vc.channel != dest:
+                await vc.move_to(dest)
+        elif voice_recv is not None:
+            await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
+        print(f"[VOIX] le bot va dans {dest.name}")
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        """Mode « suis-moi » : le bot change de salon en même temps que la personne suivie."""
+        if not self._follow or (member.guild.id, member.id) != self._follow:
+            return
+        if after.channel and after.channel != before.channel:
+            try:
+                await self._go_to(after.channel)
+            except Exception as e:
+                print(f"[VOIX] suivi impossible : {type(e).__name__}: {e}")
+
+    @app_commands.command(name="viens", description="🎙️ Le bot Brams Score vient dans ton salon vocal (tu peux ensuite lui parler : « Brams… »)")
+    async def viens(self, interaction: discord.Interaction):
+        voice = getattr(interaction.user, "voice", None)
+        if not voice or not voice.channel:
+            await interaction.response.send_message("Rejoins d'abord un salon vocal.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self._go_to(voice.channel)
+            await interaction.followup.send(f"J'arrive dans {voice.channel.mention}. Dis « Brams… » pour me parler.", ephemeral=True)
+        except Exception as e:
+            await interaction.followup.send(f"Impossible de venir : {type(e).__name__}", ephemeral=True)
+
+    @app_commands.command(name="suis_moi", description="🚶 Le bot Brams Score te suit de salon vocal en salon vocal (relance pour arrêter)")
+    async def suis_moi(self, interaction: discord.Interaction):
+        key = (interaction.guild_id, interaction.user.id)
+        if self._follow == key:
+            self._follow = None
+            await interaction.response.send_message("Je ne te suis plus.", ephemeral=True)
+            return
+        self._follow = key
+        await interaction.response.send_message("Je te suis partout en vocal. Relance /suis_moi pour arrêter.", ephemeral=True)
+        voice = getattr(interaction.user, "voice", None)
+        if voice and voice.channel:
+            try:
+                await self._go_to(voice.channel)
+            except Exception as e:
+                print(f"[VOIX] /suis_moi : {type(e).__name__}: {e}")
 
     async def _speak(self, text: str) -> None:
         import edge_tts
