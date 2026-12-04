@@ -37,7 +37,10 @@ END_SILENCE_S = 0.9      # fin de phrase après ce silence
 MIN_UTTERANCE_S = 0.6
 MAX_UTTERANCE_S = 15.0
 BYTES_PER_S = 48000 * 2 * 2  # PCM reçu : 48 kHz, stéréo, 16 bits
-TTS_VOICE = "fr-FR-HenriNeural"
+TTS_VOICE = "fr-FR-HenriNeural"  # secours si fish.audio n'est pas configuré
+# Même voix que les sons d'arrivée de Central 46 (faits sur fish.audio) : FISH_API_KEY et
+# FISH_VOICE_ID (l'identifiant du modèle de voix, fish.audio/m/<id>) dans le .env de la VM.
+FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 STT_MODEL = "whisper-large-v3-turbo"
 
 # « Brams », tel que Whisper peut l'écrire, en début de phrase (après un éventuel « hey », « ok »…).
@@ -206,6 +209,26 @@ class AssistantVocal(commands.Cog):
                     raise RuntimeError(f"STT HTTP {r.status}: {str(body)[:200]}")
                 return (body.get("text") or "").strip()
 
+    async def _fish_tts(self, text: str, path: str) -> bool:
+        key, voice = os.environ.get("FISH_API_KEY"), os.environ.get("FISH_VOICE_ID")
+        if not key or not voice:
+            return False
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.post(FISH_TTS_URL,
+                                  json={"text": text, "reference_id": voice, "format": "mp3", "latency": "balanced"},
+                                  headers={"Authorization": f"Bearer {key}", "model": "s1"}) as r:
+                    if r.status != 200:
+                        print(f"[VOIX] fish.audio HTTP {r.status}: {(await r.text())[:200]}")
+                        return False
+                    with open(path, "wb") as f:
+                        f.write(await r.read())
+            return True
+        except Exception as e:
+            print(f"[VOIX] fish.audio impossible : {type(e).__name__}: {e}")
+            return False
+
     async def _speak(self, text: str) -> None:
         import edge_tts
         ch = self.bot.get_channel(CHANNEL_ID)
@@ -215,7 +238,8 @@ class AssistantVocal(commands.Cog):
         fd, path = tempfile.mkstemp(suffix=".mp3")
         os.close(fd)
         try:
-            await edge_tts.Communicate(text, TTS_VOICE).save(path)
+            if not await self._fish_tts(text, path):
+                await edge_tts.Communicate(text, TTS_VOICE).save(path)
             for _ in range(40):  # un son en cours : on attend qu'il finisse (10 s max)
                 if not vc.is_playing():
                     break
