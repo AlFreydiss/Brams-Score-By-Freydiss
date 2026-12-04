@@ -87,6 +87,7 @@ STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonk
 # Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams Score » pendant ce
 # délai (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams Score… ».
 FOLLOWUP_S = 20
+CODE_CONFIRM_S = 20  # délai pour dire « oui » avant l'exécution d'un code généré
 ARMED_S = 10  # après « Brams Score » seul (réponse « Oui ? »), la phrase suivante compte comme un ordre complet
 # Phrases que Whisper invente sur du bruit ou du silence : jamais prises pour une demande.
 _HALLUCINATIONS = {"merci", "merci.", "merci d'avoir regardé", "merci d'avoir regardé !", "sous-titres réalisés par la communauté d'amara.org",
@@ -130,6 +131,11 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"expulser\", \"membre\": <id>} : kick du serveur (il peut revenir avec une invitation) (ADMIN)\n"
     "- {\"type\": \"renommer\", \"membre\": <id>, \"pseudo\": \"nouveau pseudo\"} : change son pseudo sur le serveur (ADMIN)\n"
     "- {\"type\": \"ecrire\", \"salon\": \"nom du salon texte\", \"texte\": \"message\"} : écrit un message dans un salon texte (ADMIN)\n"
+    "- {\"type\": \"code\", \"description\": \"ce que le code va faire, en 1 phrase\", \"python\": \"corps d'une fonction "
+    "async\"} : UNIQUEMENT si le demandeur est le PROPRIÉTAIRE (indiqué dans le contexte) et qu'aucune autre action ne "
+    "convient. Le code (discord.py 2.x) a accès à : bot, guild, author (le propriétaire), discord, asyncio. Pas d'import, "
+    "pas de fichier, pas de système, pas de token. Il peut finir par `return \"résumé\"`. Ta \"reponse\" annonce ce que "
+    "tu vas faire et demande confirmation (« je le fais ? »).\n"
     "- Si on te demande un truc qu'aucune action ne permet, dis-le franchement en une phrase et propose l'action la plus proche.\n"
     "- {\"type\": \"aller_dire\", \"salon\": <id>, \"texte\": \"ce que tu vas dire là-bas\"} : TOI tu vas dans un autre "
     "salon dire un message (« va en Détente 8 dire à X que… »), puis tu reviens ; écris le texte tel que tu le diras "
@@ -332,6 +338,11 @@ def _resolve_role(guild, val):
     return best if best and _sim(_key(_clean_name(best.name)), k) >= 0.6 else None
 
 
+# Code généré par l'IA (action « code », propriétaire seulement) : mots interdits = accès système / token / fichiers
+_CODE_INTERDIT = re.compile(r"(?i)\b(import|__\w+__|open|exec|eval|compile|globals|locals|getattr|setattr|os|sys|"
+                            r"subprocess|token|environ|http\.token|_connection|leave|delete\(\)|ban)\b")
+
+
 def _rms(pcm: bytes) -> float:
     s = array.array("h", pcm)[::8]
     if not s:
@@ -423,6 +434,7 @@ class AssistantVocal(commands.Cog):
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
         self._mixer = _Mixer()
+        self._pending_code: dict[int, tuple] = {}  # propriétaire -> (code, description, expiration) en attente de « oui »
         self._recent_text: collections.deque = collections.deque(maxlen=4)  # dernières phrases (aide la transcription)
         self._stt_until: dict[tuple, float] = {}  # (clé, modèle de transcription) -> saturé jusqu'à
         self._llm_until: dict[tuple, float] = {}  # (clé, modèle d'IA) -> saturé jusqu'à
@@ -789,7 +801,8 @@ class AssistantVocal(commands.Cog):
 
     def _context(self, member: discord.Member) -> str:
         guild = member.guild
-        lines = [f"Demandeur : {member.display_name} (id {member.id}{', fille : parle-lui au féminin' if member.id in FEMININE_IDS else ''}), "
+        proprio = " — PROPRIÉTAIRE du bot : l'action code lui est permise" if member.id in AUTO_FOLLOW_IDS else ""
+        lines = [f"Demandeur : {member.display_name} (id {member.id}{', fille : parle-lui au féminin' if member.id in FEMININE_IDS else ''}{proprio}), "
                  f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
                  f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
                  f"(id {member.voice.channel.id if member.voice and member.voice.channel else '?'})."]
@@ -826,6 +839,26 @@ class AssistantVocal(commands.Cog):
                 except Exception as e:
                     print(f"[VOIX] retour dans {back.name} impossible : {type(e).__name__}: {e}")
 
+    async def _run_code(self, member, code: str, description: str) -> str:
+        """Exécute le code validé par le propriétaire (20 s max) et lui envoie une trace en message privé."""
+        src = "async def __act(bot, guild, author, discord, asyncio):\n" + "\n".join("    " + l for l in code.splitlines())
+        env: dict = {"__builtins__": {k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
+                                      for k in ("len", "range", "min", "max", "sum", "sorted", "list", "dict", "set",
+                                                "str", "int", "float", "bool", "enumerate", "zip", "any", "all",
+                                                "isinstance", "print", "round", "abs", "reversed", "tuple", "Exception")}}
+        try:
+            exec(compile(src, "<code vocal>", "exec"), env)
+            res = await asyncio.wait_for(env["__act"](self.bot, member.guild, member, discord, asyncio), timeout=20)
+            out = str(res) if res is not None else "fait"
+        except Exception as e:
+            out = f"erreur : {type(e).__name__}: {str(e)[:150]}"
+        print(f"[VOIX] code exécuté pour {member} ({description}) -> {out[:200]}")
+        try:
+            await member.send(f"🧩 Code vocal exécuté : {description}\n```py\n{code[:1700]}\n```\n→ {out[:200]}")
+        except Exception:
+            pass
+        return out
+
     async def _run_actions(self, member: discord.Member, actions: list, question: str = "",
                            later: list | None = None) -> list[str]:
         """Exécute les actions demandées. Les droits sont revérifiés ici (on ne se fie pas à l'IA)."""
@@ -837,6 +870,22 @@ class AssistantVocal(commands.Cog):
                 continue
             kind = a.get("type")
             try:
+                if kind == "code":
+                    if member.id not in AUTO_FOLLOW_IDS:
+                        problems.append("réservé à Freydiss")
+                        continue
+                    code = str(a.get("python") or "").strip()
+                    if not code:
+                        problems.append("pas de code")
+                        continue
+                    bad = _CODE_INTERDIT.search(code)
+                    if bad:
+                        problems.append(f"code refusé (mot interdit : {bad.group(0)})")
+                        continue
+                    self._pending_code[member.id] = (code, str(a.get("description") or "")[:200],
+                                                     time.monotonic() + CODE_CONFIRM_S)
+                    print(f"[VOIX] code en attente de confirmation pour {member} : {code[:200]!r}")
+                    continue
                 if kind in ("manege", "stop_manege", "timeout", "expulser", "renommer", "ecrire"):
                     if not _is_admin(member):
                         problems.append("pas admin")
@@ -1204,6 +1253,21 @@ class AssistantVocal(commands.Cog):
             t_stt = time.monotonic() - t0
             if text:
                 self._recent_text.append(text)
+            pend = self._pending_code.get(user.id)
+            if pend and time.monotonic() < pend[2]:
+                low = _key(text)
+                if re.search(r"\b(oui|ouais|vas y|go|valide|confirme|fais le|lance)\b", low):
+                    del self._pending_code[user.id]
+                    ch0 = self.bot.get_channel(CHANNEL_ID)
+                    mem0 = ch0.guild.get_member(user.id) if ch0 else None
+                    if mem0:
+                        out = await self._run_code(mem0, pend[0], pend[1])
+                        await self._speak("C'est fait." if not out.startswith("erreur") else "Ça a planté, je t'ai envoyé l'erreur en privé.")
+                    return
+                if re.search(r"\b(non|annule|laisse|stop)\b", low):
+                    del self._pending_code[user.id]
+                    await self._speak("Ok, j'annule.")
+                    return
             q, au_debut = _wake(text)
             m = q is not None
             if not m and time.monotonic() < self._armed.pop(user.id, 0):
