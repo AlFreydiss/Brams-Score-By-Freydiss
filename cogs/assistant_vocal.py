@@ -78,7 +78,9 @@ STT_MODELS = (STT_MODEL, "whisper-large-v3-turbo")
 # IA de la réponse : 2 modèles Groq à quotas séparés (8 000 tokens/min chacun en gratuit)
 LLM_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 LLM_MAX_TOKENS = 400
-DIVISION_0_ROLE_ID = 1502420669244248156  # rôle Division 0 : autorisé aux actions de modération par la voix
+DIVISION_0_ROLE_ID = 1502420669244248156
+# Membres dont il faut parler au féminin (l'IA ne peut pas le deviner d'un pseudo)
+FEMININE_IDS = {1495896013037113366}  # Amel  # rôle Division 0 : autorisé aux actions de modération par la voix
 # Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
 STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
              "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
@@ -780,7 +782,7 @@ class AssistantVocal(commands.Cog):
 
     def _context(self, member: discord.Member) -> str:
         guild = member.guild
-        lines = [f"Demandeur : {member.display_name} (id {member.id}), "
+        lines = [f"Demandeur : {member.display_name} (id {member.id}{', fille : parle-lui au féminin' if member.id in FEMININE_IDS else ''}), "
                  f"{'ADMIN' if _is_admin(member) else 'pas admin'}, "
                  f"dans le salon {member.voice.channel.name if member.voice and member.voice.channel else '?'} "
                  f"(id {member.voice.channel.id if member.voice and member.voice.channel else '?'})."]
@@ -789,7 +791,8 @@ class AssistantVocal(commands.Cog):
         for ch in guild.voice_channels:
             for m in ch.members:
                 if not m.bot and n < 60:
-                    lines.append(f"{m.display_name} = {m.id} (salon {_clean_name(ch.name)})")
+                    fem = ", fille : accorde au féminin" if m.id in FEMININE_IDS else ""
+                    lines.append(f"{m.display_name} = {m.id} (salon {_clean_name(ch.name)}{fem})")
                     n += 1
         lines.append("Salons vocaux (nom = id, recopie l'id EXACT du salon demandé) :")
         lines += [f"{_clean_name(c.name)} = {c.id}" for c in guild.voice_channels]
