@@ -124,6 +124,13 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"arreter_suivre\"} : tu arrêtes de suivre quelqu'un\n"
     "- IMPORTANT : « va dans X et dis / insulte / annonce / clashe… » = TOUJOURS aller_dire (jamais venir), avec le "
     "texte complet que tu diras là-bas (les insultes ou vannes écrites en entier).\n"
+    "- {\"type\": \"manege\", \"membre\": <id>} : fait tourner le membre dans tous les salons vocaux en boucle (ADMIN)\n"
+    "- {\"type\": \"stop_manege\", \"membre\": <id ou \"tous\">} : arrête le manège (ADMIN)\n"
+    "- {\"type\": \"timeout\", \"membre\": <id>, \"minutes\": 1-1440} : exclusion temporaire, ne peut plus parler ni écrire (ADMIN)\n"
+    "- {\"type\": \"expulser\", \"membre\": <id>} : kick du serveur (il peut revenir avec une invitation) (ADMIN)\n"
+    "- {\"type\": \"renommer\", \"membre\": <id>, \"pseudo\": \"nouveau pseudo\"} : change son pseudo sur le serveur (ADMIN)\n"
+    "- {\"type\": \"ecrire\", \"salon\": \"nom du salon texte\", \"texte\": \"message\"} : écrit un message dans un salon texte (ADMIN)\n"
+    "- Si on te demande un truc qu'aucune action ne permet, dis-le franchement en une phrase et propose l'action la plus proche.\n"
     "- {\"type\": \"aller_dire\", \"salon\": <id>, \"texte\": \"ce que tu vas dire là-bas\"} : TOI tu vas dans un autre "
     "salon dire un message (« va en Détente 8 dire à X que… »), puis tu reviens ; écris le texte tel que tu le diras "
     "là-bas, en t'adressant aux gens de ce salon (ADMIN seulement)\n"
@@ -794,6 +801,7 @@ class AssistantVocal(commands.Cog):
                     fem = ", fille : accorde au féminin" if m.id in FEMININE_IDS else ""
                     lines.append(f"{m.display_name} = {m.id} (salon {_clean_name(ch.name)}{fem})")
                     n += 1
+        lines.append("Salons texte : " + ", ".join(_clean_name(c.name) for c in guild.text_channels[:60]))
         lines.append("Salons vocaux (nom = id, recopie l'id EXACT du salon demandé) :")
         lines += [f"{_clean_name(c.name)} = {c.id}" for c in guild.voice_channels]
         lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
@@ -829,6 +837,58 @@ class AssistantVocal(commands.Cog):
                 continue
             kind = a.get("type")
             try:
+                if kind in ("manege", "stop_manege", "timeout", "expulser", "renommer", "ecrire"):
+                    if not _is_admin(member):
+                        problems.append("pas admin")
+                        continue
+                    raison = f"Assistant vocal, demandé par {member}"
+                    if kind == "ecrire":
+                        k = _key(str(a.get("salon") or ""))
+                        cands = [c for c in guild.text_channels if c.permissions_for(guild.me).send_messages]
+                        dest = max(cands, key=lambda c: _sim(_key(_clean_name(c.name)), k), default=None) if k else None
+                        texte = str(a.get("texte") or "").strip()[:1500]
+                        if not dest or not texte or _sim(_key(_clean_name(dest.name)), k) < 0.5:
+                            problems.append("salon texte introuvable")
+                            continue
+                        await dest.send(texte, allowed_mentions=discord.AllowedMentions.none())
+                        print(f"[VOIX] {member} : message écrit dans #{dest.name}")
+                        continue
+                    manege = self.bot.get_cog("ManegeCog")
+                    if kind == "stop_manege":
+                        if manege is None:
+                            continue
+                        cibles = _resolve_members(guild, a.get("membre"), member) if a.get("membre") not in (None, "", "tous") else None
+                        for k2 in [k2 for k2 in manege._runs if k2[0] == guild.id
+                                   and (cibles is None or k2[1] in {c.id for c in cibles})]:
+                            manege._runs[k2].cancel()
+                        continue
+                    cibles = _resolve_members(guild, a.get("membre"), member)
+                    if not cibles:
+                        problems.append("membre introuvable")
+                        continue
+                    for target in cibles:
+                        if (target.id in AUTO_FOLLOW_IDS or target.guild_permissions.administrator) and kind in ("timeout", "expulser"):
+                            problems.append(f"je touche pas à {target.display_name}")
+                            continue
+                        if kind == "manege":
+                            if manege is None or not target.voice or (guild.id, target.id) in manege._runs:
+                                continue
+                            route = manege._route(target)
+                            if len(route) >= 2:
+                                manege._runs[(guild.id, target.id)] = asyncio.create_task(
+                                    manege._ride(target, target.voice.channel, route))
+                                print(f"[VOIX] {member} : manège pour {target}")
+                        elif kind == "timeout":
+                            minutes = max(1, min(1440, int(a.get("minutes") or 5)))
+                            await target.timeout(discord.utils.utcnow() + __import__("datetime").timedelta(minutes=minutes), reason=raison)
+                            print(f"[VOIX] {member} : timeout {minutes} min pour {target}")
+                        elif kind == "expulser":
+                            await target.kick(reason=raison)
+                            print(f"[VOIX] {member} : {target} expulsé")
+                        elif kind == "renommer":
+                            await target.edit(nick=str(a.get("pseudo") or "")[:32] or None, reason=raison)
+                            print(f"[VOIX] {member} : {target} renommé")
+                    continue
                 if kind == "aller_dire":
                     if not _is_admin(member):
                         problems.append("pas admin")
@@ -1200,7 +1260,7 @@ class AssistantVocal(commands.Cog):
             if not isinstance(actions, list):
                 actions = [actions]
             if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
-                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd", "retirer_role", "ajouter_role", "aller_dire")]
+                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ('deplacer', 'deconnecter', 'muet', 'sourd', 'retirer_role', 'ajouter_role', 'aller_dire', 'manege', 'stop_manege', 'timeout', 'expulser', 'renommer', 'ecrire')]
                 if retirees:  # sans le mot-clé : il se tait (ni action, ni réponse, ni message à répéter)
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
                     return
