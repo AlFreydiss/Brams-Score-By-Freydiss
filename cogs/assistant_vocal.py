@@ -111,6 +111,9 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"venir\", \"salon\": <id>} : TOI (le bot) tu vas dans ce salon ; sans salon = celui du demandeur\n"
     "- {\"type\": \"suivre\", \"membre\": <id>} : TOI tu suis ce membre de salon en salon (par défaut le demandeur)\n"
     "- {\"type\": \"arreter_suivre\"} : tu arrêtes de suivre quelqu'un\n"
+    "- {\"type\": \"aller_dire\", \"salon\": <id>, \"texte\": \"ce que tu vas dire là-bas\"} : TOI tu vas dans un autre "
+    "salon dire un message (« va en Détente 8 dire à X que… »), puis tu reviens ; écris le texte tel que tu le diras "
+    "là-bas, en t'adressant aux gens de ce salon (ADMIN seulement)\n"
     "- {\"type\": \"retirer_role\", \"membre\": <id ou \"tous\">, \"role\": \"nom du rôle\" ou \"tous\"} : enlever un rôle "
     "(\"tous\" = tous ses rôles) (ADMIN seulement)\n"
     "- {\"type\": \"ajouter_role\", \"membre\": <id ou \"tous\">, \"role\": \"nom du rôle\"} : donner un rôle (ADMIN seulement)\n"
@@ -730,7 +733,27 @@ class AssistantVocal(commands.Cog):
         lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
         return "\n".join(lines)
 
-    async def _run_actions(self, member: discord.Member, actions: list, question: str = "") -> list[str]:
+    async def _messenger(self, dest, texte: str, back) -> None:
+        """Va dans `dest`, dit `texte`, puis revient dans `back` (le salon de départ)."""
+        try:
+            await self._go_to(dest)
+            vc = dest.guild.voice_client
+            if vc and vc.is_connected():
+                from cogs.manege import attendre_chiffrement
+                await attendre_chiffrement(vc)
+                await self._speak(texte)
+                print(f"[VOIX] message dit dans {dest.name} : {texte[:80]}")
+        except Exception as e:
+            print(f"[VOIX] message dans {getattr(dest, 'name', dest)} impossible : {type(e).__name__}: {e}")
+        finally:
+            if back is not None:
+                try:
+                    await self._go_to(back)
+                except Exception as e:
+                    print(f"[VOIX] retour dans {back.name} impossible : {type(e).__name__}: {e}")
+
+    async def _run_actions(self, member: discord.Member, actions: list, question: str = "",
+                           later: list | None = None) -> list[str]:
         """Exécute les actions demandées. Les droits sont revérifiés ici (on ne se fie pas à l'IA)."""
         guild, problems = member.guild, []
         ch = self.bot.get_channel(CHANNEL_ID)
@@ -740,6 +763,22 @@ class AssistantVocal(commands.Cog):
                 continue
             kind = a.get("type")
             try:
+                if kind == "aller_dire":
+                    if not _is_admin(member):
+                        problems.append("pas admin")
+                        continue
+                    dest = _resolve_channel(guild, a.get("salon"))
+                    texte = str(a.get("texte") or "").strip()[:400]
+                    if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)) or not texte:
+                        problems.append("salon ou message introuvable")
+                        continue
+                    if not any(not m.bot for m in dest.members):
+                        problems.append(f"personne dans {_clean_name(dest.name)}")
+                        continue
+                    back = vc.channel if vc and vc.is_connected() else None
+                    if later is not None:  # après la réponse ici (« j'y vais »), il part dire le message puis revient
+                        later.append(lambda d=dest, t=texte, b=back: self._messenger(d, t, b))
+                    continue
                 if kind in ("retirer_role", "ajouter_role"):
                     if not _is_admin(member):
                         problems.append("pas admin")
@@ -1085,10 +1124,11 @@ class AssistantVocal(commands.Cog):
                 data = {"reponse": raw, "actions": []}
             answer = str(data.get("reponse") or "").strip()
             actions = data.get("actions") or []
+            later: list = []
             if not isinstance(actions, list):
                 actions = [actions]
             if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
-                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd", "retirer_role", "ajouter_role")]
+                retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd", "retirer_role", "ajouter_role", "aller_dire")]
                 if retirees:
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
                     answer = "Pour ça, redis-le en commençant par Brams Score."
@@ -1097,7 +1137,7 @@ class AssistantVocal(commands.Cog):
                 return  # la phrase ne lui était pas adressée : il se tait
             if actions and member:
                 print(f"[VOIX] actions : {actions}")
-                problems = await self._run_actions(member, actions, question)
+                problems = await self._run_actions(member, actions, question, later)
                 if problems:
                     answer = (answer + " " if answer else "") + "Par contre j'ai pas réussi : " + ", ".join(problems) + "."
             if not answer:
@@ -1108,6 +1148,8 @@ class AssistantVocal(commands.Cog):
             self._history = self._history[-4:]
             print(f"[VOIX] réponse : {answer}")
             await self._speak(answer)
+            for job in later:  # actions à faire après avoir répondu (messager)
+                await job()
             self._followup[user.id] = time.monotonic() + FOLLOWUP_S
         except Exception as e:
             print(f"[VOIX] demande de {user} en échec : {type(e).__name__}: {e}")
