@@ -38,8 +38,8 @@ try:
 except ImportError:
     audioop = None
 
-# Un bot n'entend que le salon où il est : il suit donc automatiquement Freydiss (2 comptes) dans le
-# salon vocal où il va, pour être toujours à portée de voix. /suis_moi fait pareil pour quelqu'un d'autre.
+# Un bot n'entend que le salon où il est. Pas de suivi automatique (choix de Freydiss) : on le fait venir
+# avec /viens ; /suis_moi (ou « Brams, suis-moi ») le fait suivre quelqu'un tant qu'on ne l'arrête pas.
 AUTO_FOLLOW_IDS = {1094070545248694342, 1529571471205072936}
 CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs/manege.py)
 OPUS_SILENCE = b"\xf8\xff\xfe"
@@ -224,7 +224,8 @@ class AssistantVocal(commands.Cog):
         self._preroll: dict[int, collections.deque] = {}  # dernières trames calmes de chacun (début de phrase)
         self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
         self._follow: tuple[int, int] | None = None  # (guild, membre) que le bot suit de salon en salon
-        self._auto = True  # suit Freydiss d'office ; « Brams, arrête de me suivre » (ou /suis_moi) le coupe
+        self._auto = False  # suivi automatique de Freydiss : désactivé (il préfère /viens)
+        self._move_lock = asyncio.Lock()  # un seul déplacement du bot à la fois (/viens, suivi, reconnexion)
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
@@ -599,13 +600,22 @@ class AssistantVocal(commands.Cog):
 
     async def _go_to(self, dest) -> None:
         """Le bot se rend dans `dest` (déplacement de sa connexion, l'écoute continue)."""
-        vc = dest.guild.voice_client
-        if vc and vc.is_connected():
-            if vc.channel != dest:
+        async with self._move_lock:
+            vc = dest.guild.voice_client
+            if vc and vc.is_connected() and vc.channel == dest:
+                return
+            if vc and vc.is_connected() and isinstance(vc, voice_recv.VoiceRecvClient):
                 await vc.move_to(dest)
-        elif voice_recv is not None:
-            await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
-        print(f"[VOIX] le bot va dans {dest.name}")
+            else:
+                # connexion à moitié fermée, ou client sans écoute (laissé par un son d'arrivée) : on repart propre
+                if vc:
+                    try:
+                        await vc.disconnect(force=True)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+                await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
+            print(f"[VOIX] le bot va dans {dest.name}")
 
     def _follow_target(self, guild):
         """Membre suivi : celui de /suis_moi, sinon Freydiss (s'il est en vocal) tant que le suivi auto est actif."""
@@ -642,7 +652,8 @@ class AssistantVocal(commands.Cog):
             await self._go_to(voice.channel)
             await interaction.followup.send(f"J'arrive dans {voice.channel.mention}. Dis « Brams… » pour me parler.", ephemeral=True)
         except Exception as e:
-            await interaction.followup.send(f"Impossible de venir : {type(e).__name__}", ephemeral=True)
+            print(f"[VOIX] /viens en échec : {type(e).__name__}: {e}")
+            await interaction.followup.send(f"Impossible de venir : {type(e).__name__} ({str(e)[:120]}). Réessaie dans quelques secondes.", ephemeral=True)
 
     @app_commands.command(name="suis_moi", description="🚶 Le bot Brams Score te suit de salon vocal en salon vocal (relance pour arrêter)")
     async def suis_moi(self, interaction: discord.Interaction):
