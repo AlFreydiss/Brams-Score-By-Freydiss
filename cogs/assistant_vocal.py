@@ -47,7 +47,7 @@ CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
 END_SILENCE_S = 0.8      # fin de phrase après ce silence (petites pauses en parlant tolérées)
-DEBUG_STATS_S = 60       # diagnostic : stats du déchiffrement DAVE chaque minute (remettre 600 ensuite)
+DEBUG_STATS_S = 600      # stats du déchiffrement DAVE toutes les 10 min
 FISH_KEEPWARM_S = 45     # tant que quelqu'un est avec le bot, la voix fish.audio est gardée « chaude » (0,4 s au lieu de 4-6 s)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
@@ -379,7 +379,6 @@ class AssistantVocal(commands.Cog):
                 dur, voiced = len(st["buf"]) / BYTES_PER_S, st["voiced"] / BYTES_PER_S
                 ok = dur >= MIN_UTTERANCE_S and voiced >= min_voiced and uid not in self._busy
                 why = "envoyée" if ok else ("occupé" if uid in self._busy else "trop courte")
-                print(f"[VOIX] phrase de {getattr(st['user'], 'display_name', uid)} : {dur:.1f} s (voix {voiced:.1f} s) -> {why}")
                 if ok:
                     asyncio.create_task(self._handle(st["user"], bytes(st["buf"])))
 
@@ -683,6 +682,47 @@ class AssistantVocal(commands.Cog):
                 print(f"[VOIX] action {a} en échec : {type(e).__name__}: {e}")
         return problems
 
+    def busy_elsewhere(self, channel) -> bool:
+        """Le bot est connecté dans un AUTRE salon où il y a du monde : on ne l'en arrache pas pour un son."""
+        vc = channel.guild.voice_client
+        return bool(vc and vc.is_connected() and vc.channel and vc.channel != channel
+                    and any(not m.bot for m in vc.channel.members))
+
+    async def play_in(self, channel, source: discord.AudioSource, timeout: float = 30) -> bool:
+        """Joue `source` dans `channel` via le mixeur, sans couper l'écoute (le bot y va si besoin, sauf s'il est
+        en conversation ailleurs). Renvoie True si le son a été joué."""
+        if voice_recv is None or self.busy_elsewhere(channel):
+            source.cleanup()
+            return False
+        vc = channel.guild.voice_client
+        moved = not (vc and vc.is_connected() and vc.channel == channel)
+        await self._go_to(channel)
+        vc = channel.guild.voice_client
+        if not vc or not vc.is_connected():
+            source.cleanup()
+            return False
+        if moved:
+            from cogs.manege import attendre_chiffrement
+            await attendre_chiffrement(vc)  # sinon le début du son est inaudible
+        with self._mixer.lock:
+            self._mixer.speech.append(source)
+        end = time.monotonic() + timeout
+        while source in self._mixer.speech and time.monotonic() < end:
+            if not vc.is_connected():
+                break
+            if not vc.is_playing():
+                try:
+                    vc.play(self._mixer)
+                except discord.ClientException:
+                    pass
+            await asyncio.sleep(0.1)
+        with self._mixer.lock:
+            if source in self._mixer.speech:
+                self._mixer.speech.remove(source)
+                source.cleanup()
+                return False
+        return True
+
     async def _go_to(self, dest) -> None:
         """Le bot se rend dans `dest` (déplacement de sa connexion, l'écoute continue)."""
         async with self._move_lock:
@@ -820,8 +860,8 @@ class AssistantVocal(commands.Cog):
             t_stt = time.monotonic() - t0
             q = _wake(text)
             m = q is not None
-            if not m:
-                print(f"[VOIX] compris (sans mot-clé) : {text[:70]}")
+            if not m and re.search(r"(?i)\b(bra|bre)h?m|scor", text[:40]):
+                print(f"[VOIX] presque le mot-clé : {text[:50]}")
             if m:
                 question = q
             elif time.monotonic() < self._followup.get(user.id, 0):
@@ -861,6 +901,7 @@ class AssistantVocal(commands.Cog):
                 retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd")]
                 if retirees:
                     print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
+                    answer = "Pour ça, redis-le en commençant par Brams Score."
                 actions = [a for a in actions if a not in retirees]
             if not answer and not actions and suite:
                 return  # la phrase ne lui était pas adressée : il se tait

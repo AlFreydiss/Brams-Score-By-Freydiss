@@ -363,6 +363,20 @@ class ManegeCog(commands.Cog):
         async with lock:
             if member not in channel.members or self._sound_on_cooldown(channel.id):
                 return
+            assistant = self.bot.get_cog("AssistantVocal")
+            if assistant is not None and voice_recv is not None:
+                # passe par l'assistant : l'écoute continue, et le bot n'est pas arraché d'une conversation ailleurs
+                if assistant.busy_elsewhere(channel):
+                    print(f"[CENTRAL46] son pour {member} sauté : le bot est en conversation dans un autre salon")
+                    return
+                self._sound_cd[channel.id] = asyncio.get_running_loop().time()
+                src = discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(path, options="-vn"), volume=0.9)
+                try:
+                    if await assistant.play_in(channel, src):
+                        print(f"[CENTRAL46] {os.path.basename(path)} joué pour {member}")
+                except Exception as e:
+                    print(f"[CENTRAL46] son d'arrivée impossible pour {member} : {type(e).__name__}: {e}")
+                return
             vc = None
             try:
                 if channel.guild.voice_client:

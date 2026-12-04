@@ -3273,12 +3273,18 @@ async def _play_entry_sound(member: discord.Member, channel: discord.VoiceChanne
             _log(f"[ENTRY SOUND] Skip — {member.display_name} plus dans le salon")
             return
         vc = None
+        assistant = bot.get_cog("AssistantVocal")
+        if assistant is not None and assistant.busy_elsewhere(channel):
+            # le bot discute avec des gens dans un autre salon : on ne l'arrache pas (l'écoute n'est pas décomptée)
+            _log(f"[ENTRY SOUND] Skip — bot en conversation dans un autre salon ({member.display_name})")
+            return
         try:
-            existing = channel.guild.voice_client
-            if existing:
-                _log("[ENTRY SOUND] Déconnexion voice client existant")
-                await existing.disconnect(force=True)
             loop = asyncio.get_running_loop()
+            if assistant is None:
+                existing = channel.guild.voice_client
+                if existing:
+                    _log("[ENTRY SOUND] Déconnexion voice client existant")
+                    await existing.disconnect(force=True)
             if url.startswith("local:"):
                 stream_url = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds", url[6:])
                 ffmpeg_opts = {"options": "-vn -t 8"}
@@ -3294,6 +3300,24 @@ async def _play_entry_sound(member: discord.Member, channel: discord.VoiceChanne
                     data = data["entries"][0]
                 stream_url = data["url"]
                 ffmpeg_opts = _FFMPEG_OPTS
+            if assistant is not None:  # via l'assistant vocal : pas de déconnexion, l'écoute continue
+                source = discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(stream_url, **ffmpeg_opts), volume=0.3)
+                if not await assistant.play_in(channel, source, timeout=20):
+                    _log(f"[ENTRY SOUND] Pas joué pour {member.display_name} (écoute non décomptée)")
+                    return
+                _log(f"[ENTRY SOUND] Lecture terminée pour {member.display_name}")
+                uid2 = str(member.id)
+                u2   = get_user(_CACHE, uid2)
+                uses = u2.get("entry_sound_uses", 0) - 1
+                if uses <= 0:
+                    u2.pop("entry_sound", None)
+                    u2.pop("entry_sound_uses", None)
+                    _log(f"[ENTRY SOUND] {member.display_name} — 0 écoute restante, son retiré")
+                else:
+                    u2["entry_sound_uses"] = uses
+                    _log(f"[ENTRY SOUND] {member.display_name} — {uses} écoute(s) restante(s)")
+                _DIRTY.add(uid2)
+                return
             _log(f"[ENTRY SOUND] Connexion au salon vocal {channel.name}...")
             vc = await channel.connect(timeout=10)
             from cogs.manege import attendre_chiffrement
