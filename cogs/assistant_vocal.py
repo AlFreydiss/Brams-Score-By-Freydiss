@@ -47,6 +47,10 @@ RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
 END_SILENCE_S = 1.0      # fin de phrase après ce silence (petites pauses en parlant tolérées)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
+# Durée de VOIX (pas de silence) minimale pour envoyer une phrase à la transcription : les « ouais », « mdr »
+# trop courts ne consomment pas le quota Groq. Plus court accepté pour la personne en conversation avec le bot.
+MIN_VOICED_S = 0.45
+MIN_VOICED_FOLLOWUP_S = 0.2
 MAX_UTTERANCE_S = 15.0
 BYTES_PER_S = 48000 * 2 * 2  # PCM reçu : 48 kHz, stéréo, 16 bits
 TTS_VOICE = "fr-FR-HenriNeural"  # secours si fish.audio n'est pas configuré
@@ -314,11 +318,12 @@ class AssistantVocal(commands.Cog):
                 if not loud:
                     pre.append(pcm)
                     return
-                st = self._utt[user.id] = {"buf": bytearray(b"".join(pre)), "last_voice": now, "user": user}
+                st = self._utt[user.id] = {"buf": bytearray(b"".join(pre)), "last_voice": now, "user": user, "voiced": 0}
                 pre.clear()
             st["buf"] += pcm
             if loud:
                 st["last_voice"] = now
+                st["voiced"] += len(pcm)
 
     async def _flush_loop(self) -> None:
         while True:
@@ -330,7 +335,11 @@ class AssistantVocal(commands.Cog):
                     if now - st["last_voice"] > END_SILENCE_S or len(st["buf"]) >= MAX_UTTERANCE_S * BYTES_PER_S:
                         done.append(self._utt.pop(uid))
             for st in done:
-                if len(st["buf"]) / BYTES_PER_S >= MIN_UTTERANCE_S and st["user"].id not in self._busy:
+                uid = st["user"].id
+                in_conv = now < self._followup.get(uid, 0)
+                min_voiced = MIN_VOICED_FOLLOWUP_S if in_conv else MIN_VOICED_S
+                if (len(st["buf"]) / BYTES_PER_S >= MIN_UTTERANCE_S and st["voiced"] / BYTES_PER_S >= min_voiced
+                        and uid not in self._busy):
                     asyncio.create_task(self._handle(st["user"], bytes(st["buf"])))
 
     # ── Demande -> réponse ───────────────────────────────────────────────────
