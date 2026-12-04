@@ -132,7 +132,7 @@ SYSTEM_PROMPT = (
     "- {\"type\": \"renommer\", \"membre\": <id>, \"pseudo\": \"nouveau pseudo\"} : change son pseudo sur le serveur (ADMIN)\n"
     "- {\"type\": \"ecrire\", \"salon\": \"nom du salon texte\", \"texte\": \"message\"} : écrit un message dans un salon texte (ADMIN)\n"
     "- {\"type\": \"code\", \"description\": \"ce que le code va faire, en 1 phrase\", \"python\": \"corps d'une fonction "
-    "async\"} : UNIQUEMENT si le demandeur est le PROPRIÉTAIRE (indiqué dans le contexte) et qu'aucune autre action ne "
+    "async, sans ligne def\"} : UNIQUEMENT si le demandeur est le PROPRIÉTAIRE (indiqué dans le contexte) et qu'aucune autre action ne "
     "convient. Le code (discord.py 2.x) a accès à : bot, guild, author (le propriétaire), discord, asyncio. Pas d'import, "
     "pas de fichier, pas de système, pas de token. Il peut finir par `return \"résumé\"`. Ta \"reponse\" annonce ce que "
     "tu vas faire et demande confirmation (« je le fais ? »).\n"
@@ -843,6 +843,10 @@ class AssistantVocal(commands.Cog):
 
     async def _run_code(self, member, code: str, description: str) -> str:
         """Exécute le code validé par le propriétaire (20 s max) et lui envoie une trace en message privé."""
+        # l'IA écrit parfois une fonction complète (« async def run(): … ») au lieu du corps : on l'appelle
+        fn = re.match(r"\s*async def (\w+)\(\s*\)\s*:", code)
+        if fn:
+            code = code.rstrip() + f"\nreturn await {fn.group(1)}()"
         src = "async def __act(bot, guild, author, discord, asyncio):\n" + "\n".join("    " + l for l in code.splitlines())
         env: dict = {"__builtins__": {k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
                                       for k in ("len", "range", "min", "max", "sum", "sorted", "list", "dict", "set",
@@ -1264,7 +1268,10 @@ class AssistantVocal(commands.Cog):
                     mem0 = ch0.guild.get_member(user.id) if ch0 else None
                     if mem0:
                         out = await self._run_code(mem0, pend[0], pend[1])
-                        await self._speak("C'est fait." if not out.startswith("erreur") else "Ça a planté, je t'ai envoyé l'erreur en privé.")
+                        if out.startswith("erreur"):
+                            await self._speak("Ça a planté, je t'ai envoyé l'erreur en privé.")
+                        else:  # le résultat est dit à voix haute (« Il y a 1234 membres »…)
+                            await self._speak(out[:250] if out != "fait" else "C'est fait.")
                     return
                 if re.search(r"\b(non|annule|laisse|stop)\b", low):
                     del self._pending_code[user.id]
