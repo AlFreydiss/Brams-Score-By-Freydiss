@@ -47,6 +47,7 @@ CHANNEL_ID = 1554871712137347164  # 👑・Central 46 (le bot y campe, voir cogs
 OPUS_SILENCE = b"\xf8\xff\xfe"
 RMS_VOICE = 600          # au-dessus : quelqu'un parle (PCM 16 bits)
 END_SILENCE_S = 0.8      # fin de phrase après ce silence (petites pauses en parlant tolérées)
+DEBUG_STATS_S = 60       # diagnostic : stats du déchiffrement DAVE chaque minute (remettre 600 ensuite)
 FISH_KEEPWARM_S = 45     # tant que quelqu'un est avec le bot, la voix fish.audio est gardée « chaude » (0,4 s au lieu de 4-6 s)
 PREROLL_FRAMES = 15      # 300 ms gardées AVANT le début détecté : la première syllabe (« Brams ») n'est pas coupée
 MIN_UTTERANCE_S = 0.6
@@ -337,7 +338,7 @@ class AssistantVocal(commands.Cog):
                     target = self._follow_target(ch.guild)
                     if target and target.voice and target.voice.channel and target.voice.channel != vc.channel:
                         await self._go_to(target.voice.channel)
-                if time.monotonic() - last_stats > 600 and any(self._stats.values()):
+                if time.monotonic() - last_stats > DEBUG_STATS_S and any(self._stats.values()):
                     print(f"[VOIX] paquets DAVE : {self._stats}")
                     self._stats.update(ok=0, fail=0, nouid=0)
                     last_stats = time.monotonic()
@@ -375,8 +376,11 @@ class AssistantVocal(commands.Cog):
                 uid = st["user"].id
                 in_conv = now < self._followup.get(uid, 0)
                 min_voiced = MIN_VOICED_FOLLOWUP_S if in_conv else MIN_VOICED_S
-                if (len(st["buf"]) / BYTES_PER_S >= MIN_UTTERANCE_S and st["voiced"] / BYTES_PER_S >= min_voiced
-                        and uid not in self._busy):
+                dur, voiced = len(st["buf"]) / BYTES_PER_S, st["voiced"] / BYTES_PER_S
+                ok = dur >= MIN_UTTERANCE_S and voiced >= min_voiced and uid not in self._busy
+                why = "envoyée" if ok else ("occupé" if uid in self._busy else "trop courte")
+                print(f"[VOIX] phrase de {getattr(st['user'], 'display_name', uid)} : {dur:.1f} s (voix {voiced:.1f} s) -> {why}")
+                if ok:
                     asyncio.create_task(self._handle(st["user"], bytes(st["buf"])))
 
     # ── Demande -> réponse ───────────────────────────────────────────────────
@@ -712,6 +716,8 @@ class AssistantVocal(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Mode « suis-moi » : le bot change de salon en même temps que la personne suivie."""
+        if member.id == self.bot.user.id and before.channel != after.channel:
+            print(f"[VOIX] le bot passe de {getattr(before.channel, 'name', None)} à {getattr(after.channel, 'name', None)}")
         suivi = self._follow == (member.guild.id, member.id)
         auto = self._auto and member.id in AUTO_FOLLOW_IDS and self._follow is None
         if not (suivi or auto):
@@ -814,6 +820,8 @@ class AssistantVocal(commands.Cog):
             t_stt = time.monotonic() - t0
             q = _wake(text)
             m = q is not None
+            if not m:
+                print(f"[VOIX] compris (sans mot-clé) : {text[:70]}")
             if m:
                 question = q
             elif time.monotonic() < self._followup.get(user.id, 0):
