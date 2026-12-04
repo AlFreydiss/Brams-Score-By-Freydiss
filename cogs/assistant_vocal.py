@@ -121,7 +121,9 @@ SYSTEM_PROMPT = (
     "Utilise uniquement les identifiants des listes fournies (membres en vocal, salons). Les noms entendus sont "
     "transcrits à l'oral, donc approximatifs : prends le plus proche. « Ici » ou « avec moi » = le salon du demandeur. "
     "Si le demandeur n'est pas admin et demande de déplacer, déconnecter, rendre muet ou sourd quelqu'un, ou de toucher aux rôles, refuse gentiment, sans action. "
-    "Si tu ne trouves pas le membre ou le salon, dis-le, sans action."
+    "Pour \"salon\", si tu n'es pas sûr de l'id, mets le nom tel qu'il a été dit (ex. \"Détente 26\") ou "
+    "\"salon de <pseudo>\" (le salon où est cette personne) : le bot le retrouve lui-même. Ne refuse jamais "
+    "en disant que tu ne trouves pas un salon ou un membre : mets l'action, le bot vérifiera."
 )
 SILENT_FRAME = b"\x00" * 3840  # 20 ms de PCM 48 kHz stéréo 16 bits
 MUSIC_VOLUME = 0.15
@@ -222,6 +224,35 @@ def _clean_name(name: str) -> str:
 def _key(text: str) -> str:
     t = unicodedata.normalize("NFKD", text.lower())
     return " ".join("".join(c if c.isalnum() else " " for c in t).split())
+
+
+def _member_channel_in_text(guild, text: str, exclude=None):
+    """« le salon de Blaze » : salon vocal d'un membre dont le pseudo est cité dans la phrase."""
+    q = f" {_key(text)} "
+    for c in guild.voice_channels:
+        for m in c.members:
+            if m.bot or (exclude is not None and m.id == exclude.id):
+                continue
+            for n in (_key(_clean_name(m.display_name)), _key(m.name)):
+                if n and len(n) >= 3 and f" {n} " in q:
+                    return c
+    return None
+
+
+def _find_channel(guild, val, question: str, requester=None):
+    """Salon voulu : id ou nom donné par l'IA, « salon de <pseudo> », sinon salon / membre cité dans la phrase."""
+    v = str(val or "")
+    if v.lower().startswith("salon de "):
+        ms = _resolve_members(guild, v[9:], requester) if requester else []
+        if ms and ms[0].voice:
+            return ms[0].voice.channel
+    dest = _resolve_channel(guild, val)
+    dit = _channel_in_text(guild, question) if question else None
+    if dit:
+        return dit
+    if dest:
+        return dest
+    return _member_channel_in_text(guild, question, exclude=requester) if question else None
 
 
 def _channel_in_text(guild, text: str):
@@ -727,11 +758,11 @@ class AssistantVocal(commands.Cog):
         n = 0
         for ch in guild.voice_channels:
             for m in ch.members:
-                if not m.bot and n < 25:
+                if not m.bot and n < 60:
                     lines.append(f"{m.display_name} = {m.id} (salon {_clean_name(ch.name)})")
                     n += 1
         lines.append("Salons vocaux (nom = id, recopie l'id EXACT du salon demandé) :")
-        lines += [f"{_clean_name(c.name)} = {c.id}" for c in guild.voice_channels[:40]]
+        lines += [f"{_clean_name(c.name)} = {c.id}" for c in guild.voice_channels]
         lines.append(f"Musique en cours : {self._mixer.music_title or 'aucune'} (volume {round(self._mixer.volume / MUSIC_VOLUME * 50)} sur 100).")
         return "\n".join(lines)
 
@@ -769,7 +800,7 @@ class AssistantVocal(commands.Cog):
                     if not _is_admin(member):
                         problems.append("pas admin")
                         continue
-                    dest = _resolve_channel(guild, a.get("salon"))
+                    dest = _find_channel(guild, a.get("salon"), question, member)
                     texte = str(a.get("texte") or "").strip()[:400]
                     if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)) or not texte:
                         problems.append("salon ou message introuvable")
@@ -828,7 +859,8 @@ class AssistantVocal(commands.Cog):
                     print(f"[VOIX] {member} : {target} {kind}={etat}")
                     continue
                 if kind == "venir":
-                    dest = guild.get_channel(int(a.get("salon") or 0)) or (member.voice.channel if member.voice else None)
+                    dest = (_find_channel(guild, a.get("salon"), question, member) if a.get("salon")
+                            else (member.voice.channel if member.voice else None))
                     if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)):
                         problems.append("salon introuvable")
                         continue
@@ -862,11 +894,7 @@ class AssistantVocal(commands.Cog):
                             await target.move_to(None, reason=f"Assistant vocal, demandé par {member}")
                             print(f"[VOIX] {member} : {target} déconnecté")
                         continue
-                    dest = _resolve_channel(guild, a.get("salon"))
-                    dit = _channel_in_text(guild, question) if question else None
-                    if dit and dit != dest:  # l'IA s'est trompée d'id : le salon prononcé fait foi
-                        print(f"[VOIX] salon corrigé : {getattr(dest, 'name', None)} -> {dit.name} (dit dans la phrase)")
-                        dest = dit
+                    dest = _find_channel(guild, a.get("salon"), question, member)
                     if not isinstance(dest, (discord.VoiceChannel, discord.StageChannel)):
                         problems.append("salon introuvable")
                         continue
