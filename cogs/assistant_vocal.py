@@ -1,5 +1,5 @@
 """Assistant vocal de Central 46 : le bot écoute le salon, et quand une phrase commence par
-« Brams… » il transcrit la demande (Whisper via Groq), répond avec l'IA et lit la réponse
+« Brams Score… » il transcrit la demande (Whisper via Groq), répond avec l'IA et lit la réponse
 à voix haute (edge-tts).
 
 Réception : discord-ext-voice-recv. Il ne gère pas le chiffrement de bout en bout DAVE de
@@ -67,16 +67,17 @@ STT_MODELS = (STT_MODEL, "whisper-large-v3-turbo")
 # Mots du serveur donnés à Whisper pour qu'il les écrive correctement (les pseudos en vocal sont ajoutés à la volée).
 STT_VOCAB = ("Brams, Brams Score, Central 46, Détente, Division 0, Berrys, Yonkou, Shichibukai, Amiral, Pirate, "
              "Freydiss, Hakuji, BLAZE, Berat, Amel, Jul, Ninho, SDM, Tiakola, PNL, Gazo, Werenoi.")
-# Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams » pendant ce délai
-# (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams… ».
+# Conversation : après une réponse, la même personne peut enchaîner SANS redire « Brams Score » pendant ce
+# délai (compté depuis la fin de la réponse). Passé ce délai, il faut redire « Brams Score… ».
 FOLLOWUP_S = 20
 # Phrases que Whisper invente sur du bruit ou du silence : jamais prises pour une demande.
 _HALLUCINATIONS = {"merci", "merci.", "merci d'avoir regardé", "merci d'avoir regardé !", "sous-titres réalisés par la communauté d'amara.org",
                    "sous-titrage st' 501", "...", "musique", "♪", "bonjour", "au revoir"}
 
-# « Brams », tel que Whisper peut l'écrire, en début de phrase (après un éventuel « hey », « ok »…).
+# Mot-clé « Brams Score » (pas juste « Brams » : c'est aussi le pseudo d'un membre), tel que Whisper peut
+# l'écrire (Brahms Score, Bram's score, Bramscore…), en début de phrase (après un éventuel « hey », « ok »…).
 WAKE = re.compile(
-    r"^\W*(?:(?:hey|eh|é|ok|okay|oh|yo|dis|allô|allo)\W+)?(?:brams?|brahms?|bram'?s|bramz|brahm'?s|brème|brem)\b(?:\W+score\b)?[\s,.!?:;-]*",
+    r"^\W*(?:(?:hey|eh|é|ok|okay|oh|yo|dis|allô|allo)\W+)?(?:brams?|brahms?|bram'?s|bramz|brahm'?s|brème|brems?)\W*s?cor+e?s?\b[\s,.!?:;-]*",
     re.IGNORECASE,
 )
 
@@ -671,7 +672,7 @@ class AssistantVocal(commands.Cog):
             except Exception as e:
                 print(f"[VOIX] suivi impossible : {type(e).__name__}: {e}")
 
-    @app_commands.command(name="viens", description="🎙️ Le bot Brams Score vient dans ton salon vocal (tu peux ensuite lui parler : « Brams… »)")
+    @app_commands.command(name="viens", description="🎙️ Le bot Brams Score vient dans ton salon vocal (tu peux ensuite lui parler : « Brams Score… »)")
     async def viens(self, interaction: discord.Interaction):
         voice = getattr(interaction.user, "voice", None)
         if not voice or not voice.channel:
@@ -680,7 +681,7 @@ class AssistantVocal(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         try:
             await self._go_to(voice.channel)
-            await interaction.followup.send(f"J'arrive dans {voice.channel.mention}. Dis « Brams… » pour me parler.", ephemeral=True)
+            await interaction.followup.send(f"J'arrive dans {voice.channel.mention}. Dis « Brams Score… » pour me parler.", ephemeral=True)
         except Exception as e:
             print(f"[VOIX] /viens en échec : {type(e).__name__}: {e}")
             await interaction.followup.send(f"Impossible de venir : {type(e).__name__} ({str(e)[:120]}). Réessaie dans quelques secondes.", ephemeral=True)
@@ -793,7 +794,7 @@ class AssistantVocal(commands.Cog):
             if suite:  # sans « Brams », jamais de déplacement / mute / déco : trop risqué sur une phrase dite à quelqu'un d'autre
                 retirees = [a for a in actions if isinstance(a, dict) and a.get("type") in ("deplacer", "deconnecter", "muet", "sourd")]
                 if retirees:
-                    print(f"[VOIX] actions ignorées (pas de « Brams ») : {retirees}")
+                    print(f"[VOIX] actions ignorées (pas de « Brams Score ») : {retirees}")
                 actions = [a for a in actions if a not in retirees]
             if not answer and not actions and suite:
                 return  # la phrase ne lui était pas adressée : il se tait
