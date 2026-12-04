@@ -222,8 +222,9 @@ class AssistantVocal(commands.Cog):
         self._utt: dict[int, dict] = {}       # user_id -> {buf, last_voice, user}
         self._busy: set[int] = set()          # membres dont la demande est en cours
         self._preroll: dict[int, collections.deque] = {}  # dernières trames calmes de chacun (début de phrase)
-        self._followup: dict[int, float] = {}
-        self._follow: tuple[int, int] | None = None  # (guild, membre) que le bot suit de salon en salon  # membre -> fin du délai pour enchaîner sans « Brams »
+        self._followup: dict[int, float] = {}  # membre -> fin du délai pour enchaîner sans « Brams »
+        self._follow: tuple[int, int] | None = None  # (guild, membre) que le bot suit de salon en salon
+        self._auto = True  # suit Freydiss d'office ; « Brams, arrête de me suivre » (ou /suis_moi) le coupe
         self._history: list[dict] = []        # derniers échanges (contexte court)
         self._stats = {"ok": 0, "fail": 0, "nouid": 0}
         self._tasks: list[asyncio.Task] = []
@@ -281,6 +282,10 @@ class AssistantVocal(commands.Cog):
                     vc.listen(_Sink(self))
                     self._install_dave(vc)
                     print(f"[VOIX] écoute de {vc.channel.name} (DAVE v{getattr(vc._connection, 'dave_protocol_version', 0)})")
+                    # (re)connexion : on rejoint tout de suite la personne suivie si elle est déjà en vocal ailleurs
+                    target = self._follow_target(ch.guild)
+                    if target and target.voice and target.voice.channel and target.voice.channel != vc.channel:
+                        await self._go_to(target.voice.channel)
                 if time.monotonic() - last_stats > 600 and any(self._stats.values()):
                     print(f"[VOIX] paquets DAVE : {self._stats}")
                     self._stats.update(ok=0, fail=0, nouid=0)
@@ -543,12 +548,17 @@ class AssistantVocal(commands.Cog):
                 if kind == "suivre":
                     target = guild.get_member(int(a.get("membre") or member.id)) or member
                     self._follow = (guild.id, target.id)
+                    if target.id in AUTO_FOLLOW_IDS:
+                        self._auto = True
                     if target.voice and target.voice.channel:
                         await self._go_to(target.voice.channel)
                     print(f"[VOIX] suit {target}")
                     continue
                 if kind == "arreter_suivre":
                     self._follow = None
+                    if member.id in AUTO_FOLLOW_IDS:
+                        self._auto = False  # Freydiss ne veut plus être suivi d'office
+                    print(f"[VOIX] ne suit plus personne (demandé par {member})")
                     continue
                 if kind in ("deplacer", "deconnecter"):
                     if not _is_admin(member):
@@ -597,11 +607,22 @@ class AssistantVocal(commands.Cog):
             await dest.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
         print(f"[VOIX] le bot va dans {dest.name}")
 
+    def _follow_target(self, guild):
+        """Membre suivi : celui de /suis_moi, sinon Freydiss (s'il est en vocal) tant que le suivi auto est actif."""
+        if self._follow:
+            return guild.get_member(self._follow[1])
+        if self._auto:
+            for mid in AUTO_FOLLOW_IDS:
+                m = guild.get_member(mid)
+                if m and m.voice and m.voice.channel and m.voice.channel != guild.afk_channel:
+                    return m
+        return None
+
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Mode « suis-moi » : le bot change de salon en même temps que la personne suivie."""
         suivi = self._follow == (member.guild.id, member.id)
-        auto = member.id in AUTO_FOLLOW_IDS and self._follow is None
+        auto = self._auto and member.id in AUTO_FOLLOW_IDS and self._follow is None
         if not (suivi or auto):
             return
         if after.channel and after.channel != before.channel and after.channel != member.guild.afk_channel:
@@ -626,11 +647,16 @@ class AssistantVocal(commands.Cog):
     @app_commands.command(name="suis_moi", description="🚶 Le bot Brams Score te suit de salon vocal en salon vocal (relance pour arrêter)")
     async def suis_moi(self, interaction: discord.Interaction):
         key = (interaction.guild_id, interaction.user.id)
-        if self._follow == key:
+        auto_moi = interaction.user.id in AUTO_FOLLOW_IDS and self._auto and self._follow is None
+        if self._follow == key or auto_moi:
             self._follow = None
-            await interaction.response.send_message("Je ne te suis plus.", ephemeral=True)
+            if interaction.user.id in AUTO_FOLLOW_IDS:
+                self._auto = False
+            await interaction.response.send_message("Je ne te suis plus. Relance /suis_moi pour que je te suive.", ephemeral=True)
             return
         self._follow = key
+        if interaction.user.id in AUTO_FOLLOW_IDS:
+            self._auto = True
         await interaction.response.send_message("Je te suis partout en vocal. Relance /suis_moi pour arrêter.", ephemeral=True)
         voice = getattr(interaction.user, "voice", None)
         if voice and voice.channel:
