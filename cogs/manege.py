@@ -1,3 +1,4 @@
+import re
 import asyncio
 import json
 import os
@@ -55,7 +56,8 @@ ARRIVAL_SOUND = os.path.join(_SOUNDS_DIR, "central46_clochard.mp3")
 # Membres sans droit propre mais mis dans un salon gardé par un déplaceur autorisé : retenus ici (fichier local
 # de la VM, hors git) pour que la ronde de vérification ne les sorte pas, même après un redémarrage du bot.
 _ADMIS_PATH = os.path.join(os.path.dirname(_SOUNDS_DIR), "central46_admis.json")
-CAMP_CHANNEL_ID = 1554871712137347164  # le bot reste connecté ici en permanence (farm vocal)
+CAMP_CHANNEL_ID = None  # résolu au démarrage par le nom ci-dessous
+CAMP_CHANNEL_RE = re.compile(r"d[ée]tente\W*2$", re.I)  # le bot reste TOUJOURS dans Détente 2 (pas Détente 26)
 CAMP_CHECK_S = 10  # vérifie toutes les 10 s qu'il est bien connecté (retour rapide après une déconnexion)
 GREET_COOLDOWN_S = 120  # « Salam aleykoum <pseudo> » au plus une fois toutes les 2 min par membre
 GUARD_SWEEP_S = 30  # ronde : sort toute personne présente sans autorisation (rattrape les arrivées ratées)
@@ -140,13 +142,23 @@ class ManegeCog(commands.Cog):
         if self._camper:
             self._camper.cancel()
 
+    def _camp_channel(self):
+        if CAMP_CHANNEL_ID:
+            return self.bot.get_channel(CAMP_CHANNEL_ID)
+        for g in self.bot.guilds:
+            for c in g.voice_channels:
+                nom = re.sub(r"[^\w\s]", " ", c.name).strip()
+                if CAMP_CHANNEL_RE.search(nom):
+                    return c
+        return None
+
     async def _camp_loop(self) -> None:
         """Garde le bot connecté dans Central 46. Les sons d'arrivée le déconnectent puis le
         reconnectent ailleurs : on attend qu'aucun son ne passe avant de le renvoyer au camp."""
         await self.bot.wait_until_ready()
         while True:
             try:
-                ch = self.bot.get_channel(CAMP_CHANNEL_ID)
+                ch = self._camp_channel()
                 if isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
                     lock = getattr(self.bot, "_entry_sound_locks", {}).get(ch.guild.id)
                     vc = ch.guild.voice_client
@@ -162,8 +174,8 @@ class ManegeCog(commands.Cog):
                             else:
                                 await ch.connect(timeout=10, self_deaf=True)
                             print(f"[CAMP] connecté dans {ch.name}")
-                        elif vc.channel != ch and not any(not m.bot for m in vc.channel.members):
-                            # déplacé ailleurs par quelqu'un : il y reste tant qu'il n'est pas seul
+                        elif vc.channel != ch:
+                            # déplacé ailleurs : retour immédiat dans Détente 2
                             seul_dans = vc.channel.name
                             assistant = self.bot.get_cog("AssistantVocal")
                             if assistant is not None:
