@@ -153,8 +153,7 @@ class ManegeCog(commands.Cog):
         return None
 
     async def _camp_loop(self) -> None:
-        """Garde le bot connecté dans Central 46. Les sons d'arrivée le déconnectent puis le
-        reconnectent ailleurs : on attend qu'aucun son ne passe avant de le renvoyer au camp."""
+        """Ramène le bot dans Détente 2 après les sons d'arrivée et les déplacements."""
         await self.bot.wait_until_ready()
         while True:
             try:
@@ -168,8 +167,8 @@ class ManegeCog(commands.Cog):
                         if vc is None or not vc.is_connected():
                             if vc:
                                 await vc.disconnect(force=True)
-                            # pas sourd : l'assistant vocal (cogs/assistant_vocal.py) écoute le salon
-                            if voice_recv is not None:
+                            # L'extension peut rester installée même si l'assistant est désactivé.
+                            if assistant is not None and voice_recv is not None:
                                 await ch.connect(timeout=10, cls=voice_recv.VoiceRecvClient)
                             else:
                                 await ch.connect(timeout=10, self_deaf=True)
