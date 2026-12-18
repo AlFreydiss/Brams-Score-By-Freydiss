@@ -165,7 +165,9 @@ const DISCORD_URL = 'https://discord.gg/4FgezPpnGU'
 function DonorsMarquee() {
   const { discordId, userId } = useAuth()
   const staff = isStaff(discordId, userId)
-  const { data } = useCagnotteLive()
+  // Accueil = gros trafic : relecture lente (60 s). Le retour sur l'onglet et les
+  // modifs du staff rechargent quand même tout de suite.
+  const { data } = useCagnotteLive({ intervalMs: 60000 })
   const donors = data?.donors ?? null           // null = chargement (rien d'affiché)
   const [name, setName] = useState('')
   const [amount, setAmount] = useState('')
