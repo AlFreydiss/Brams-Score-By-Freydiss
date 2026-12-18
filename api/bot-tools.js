@@ -1314,6 +1314,28 @@ async function stripeBerries(req, res) {
 
 // Revenus Stripe (temps réel) — réservé aux ADMINS (créateur + Brams + Berat).
 const REVENUE_ADMINS = ['1094070545248694342', '1079054995917381672', '999607813334638692']
+// Suivi interne du staff. Les 9,60 € déjà comptés à l'ouverture restent acquis
+// quand le paiement antérieur passe de pending à available chez Stripe.
+const STAFF_SINCE = Date.parse('2026-12-18T03:00:00+01:00') / 1000
+const STAFF_OPENING_CENTS = 960
+
+async function staffBalance() {
+  let available = STAFF_OPENING_CENTS, pending = 0, paidOut = 0
+  const query = new URLSearchParams({ 'created[gte]': STAFF_SINCE, currency: 'eur', limit: 100 })
+  while (true) {
+    const page = await stripeApi(`/v1/balance_transactions?${query}`)
+    for (const tx of page.data) {
+      // Comme avant, les virements bancaires ne diminuent pas le cumul du panel.
+      if (['payout', 'payout_cancel', 'payout_failure'].includes(tx.type)) paidOut -= tx.net
+      else if (tx.status === 'available') available += tx.net
+      else if (tx.status === 'pending') pending += tx.net
+    }
+    if (!page.has_more) break
+    query.set('starting_after', page.data[page.data.length - 1].id)
+  }
+  return { available, pending, paidOut }
+}
+
 async function stripeRevenue(req, res) {
   setStripeCors(res)
   if (req.method === 'OPTIONS') return res.status(204).end()
@@ -1322,28 +1344,22 @@ async function stripeRevenue(req, res) {
     const { user } = await getAuthedSupabaseUser(req)
     const discordId = resolveDiscordId(user)
     if (!REVENUE_ADMINS.includes(String(discordId))) return res.status(403).json({ error: 'Réservé aux admins.' })
-    const [balance, charges, payouts] = await Promise.all([
-      stripeApi('/v1/balance'),
-      stripeApi('/v1/charges?limit=15'),
-      stripeApi('/v1/payouts?limit=100'),
+    const [{ available, pending, paidOut }, charges] = await Promise.all([
+      staffBalance(),
+      stripeApi(`/v1/charges?limit=15&created[gte]=${STAFF_SINCE}`),
     ])
-    const sum = (arr) => (arr || []).reduce((s, b) => s + (b.amount || 0), 0)
-    const recent = (charges.data || []).map(c => ({
-      amount: c.amount, currency: c.currency, paid: c.paid, refunded: c.refunded, status: c.status,
+    const recent = charges.data.filter(c => c.currency === 'eur').map(c => ({
+      // La liste barre le montant d'origine lors d'un remboursement intégral.
+      amount: c.refunded ? c.amount : c.amount - (c.amount_refunded || 0),
+      currency: c.currency, paid: c.paid, refunded: c.refunded, status: c.status,
       created: c.created, desc: c.description || c.calculated_statement_descriptor || '',
       email: c.billing_details?.email || c.receipt_email || null,
     }))
-    const totalPaid = recent.filter(c => c.paid && !c.refunded).reduce((s, c) => s + c.amount, 0)
-    const available = sum(balance.available)
-    const pending = sum(balance.pending)
-    // Déjà viré vers la banque (jusqu'aux 100 derniers virements ; paginer si ça dépasse un jour).
-    const paidOut = (payouts.data || []).filter(p => p.status !== 'failed' && p.status !== 'canceled').reduce((s, p) => s + (p.amount || 0), 0)
+    const paid = recent.filter(c => c.paid && !c.refunded)
     return res.status(200).json({
-      ok: true, currency: 'eur',
-      available, pending, paidOut,
-      // Cumul encaissé : ne retombe jamais à 0 après un virement (le payout passe de "available" à "paidOut").
-      total: available + pending + paidOut,
-      recentTotal: totalPaid, recentCount: recent.filter(c => c.paid).length, recent,
+      ok: true, currency: 'eur', since: STAFF_SINCE,
+      available, pending, paidOut, total: available + pending,
+      recentTotal: paid.reduce((s, c) => s + c.amount, 0), recentCount: paid.length, recent,
     })
   } catch (e) {
     return res.status(e.status || 500).json({ error: e?.message || 'Erreur revenus' })

@@ -204,13 +204,18 @@ function LiveTag() {
 }
 
 // ── Vues ─────────────────────────────────────────────────────────────────────
+function StaffBalance({ revenue }) {
+  const date = revenue?.since && new Date(revenue.since * 1000).toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris' })
+  return <Kpi label="Solde dispo" value={revenue ? eur(revenue.available) : '—'} sub={date ? `Cumul staff depuis le ${date}` : 'Suivi staff'} subColor={C.pos} />
+}
+
 function Overview({ revenue, revErr, reportCount }) {
   const series = useMemo(() => last7Series(revenue?.recent), [revenue])
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 14 }}>
         <Kpi label="Encaissé récent" value={revenue ? eur(revenue.recentTotal) : '—'} sub={revenue ? `${revenue.recentCount} paiements` : 'Stripe'} />
-        <Kpi label="Solde dispo" value={revenue ? eur(revenue.total ?? revenue.available) : '—'} sub="Disponible" subColor={C.pos} />
+        <StaffBalance revenue={revenue} />
         <Kpi label="En attente" value={revenue ? eur(revenue.pending) : '—'} sub="En cours de versement" />
         <Kpi label="Signalements" value={String(reportCount ?? 0)} sub={reportCount ? 'À traiter' : 'Aucun ouvert'} subColor={reportCount ? C.neg : C.pos} />
       </div>
@@ -241,7 +246,7 @@ function RevenusView({ revenue, revErr }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 14 }}>
-        <Kpi label="Solde dispo" value={revenue ? eur(revenue.total ?? revenue.available) : '—'} subColor={C.pos} sub="Disponible" />
+        <StaffBalance revenue={revenue} />
         <Kpi label="En attente" value={revenue ? eur(revenue.pending) : '—'} sub="Versement à venir" />
         <Kpi label="Encaissé récent" value={revenue ? eur(revenue.recentTotal) : '—'} sub={revenue ? `${revenue.recentCount} paiements` : '—'} />
       </div>
