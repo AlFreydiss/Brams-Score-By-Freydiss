@@ -1,5 +1,7 @@
 ﻿import { createClient } from '@supabase/supabase-js'
 import { getAccessToken } from './supabaseRest.js'
+import { summarizeDonors } from './cagnotteRules.js'
+import { notifyCagnotteChanged } from './cagnotteSync.js'
 
 const url = import.meta.env.VITE_SUPABASE_URL || ''
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY || ''
@@ -203,17 +205,20 @@ export async function searchMembers(term) {
 const _hdr = (token) => ({ apikey: key, Authorization: `Bearer ${token || key}`, Accept: 'application/json' })
 
 // Tout en un : config cagnotte + liste des dons + total collecté.
+// Renvoie null si la lecture échoue : l'appelant garde alors ses dernières données
+// (jamais de faux « 0 € » affiché pendant une coupure réseau).
 export async function fetchCagnotte(opts = {}) {
-  if (!url || !key) return { goal: 200, title: 'Cagnotte Brams', subtitle: '', donors: [], total: 0 }
+  if (!url || !key) return null
   try {
     const [cR, dR] = await Promise.all([
       fetch(`${url}/rest/v1/cagnotte?id=eq.1&select=goal,title,subtitle&limit=1`, { headers: _hdr() }),
       fetch(`${url}/rest/v1/donors?select=id,name,amount,message,created_at&order=created_at.desc`, { headers: _hdr() }),
     ])
-    const cfg = cR.ok ? (await cR.json())[0] : null
-    let donors = dR.ok ? await dR.json() : []
-    if (!Array.isArray(donors)) donors = []
-    const total = donors.reduce((s, d) => s + (Number(d.amount) || 0), 0)
+    if (!cR.ok || !dR.ok) return null
+    const cfg = (await cR.json())[0] || null
+    let donors = await dR.json()
+    if (!Array.isArray(donors)) return null
+    const { total } = summarizeDonors(donors)
 
     // Résout la photo de profil des donateurs (match username) UNIQUEMENT si demandé
     // (page /soutenir). Hors de là (marquee accueil = gros trafic) on n'interroge PAS
@@ -237,58 +242,54 @@ export async function fetchCagnotte(opts = {}) {
     }
 
     return {
-      goal: Number(cfg?.goal) || 200,
+      goal: Number(cfg?.goal) || 0,
       title: cfg?.title || 'Cagnotte Brams',
       subtitle: cfg?.subtitle || '',
       donors,
       total,
     }
-  } catch { return { goal: 200, title: 'Cagnotte Brams', subtitle: '', donors: [], total: 0 } }
+  } catch { return null }
 }
 
 export async function fetchDonors() {
-  return (await fetchCagnotte()).donors
+  return (await fetchCagnotte())?.donors ?? null
 }
 
-export async function addDonor(name, amount, message) {
-  if (!url || !key) return { error: 'config' }
+// ── Écritures staff : toutes passent par /api/cagnotte-admin (clé service côté
+// serveur, staff vérifié). Chaque succès prévient les autres affichages.
+async function cagnotteAdminCall(method, body) {
   const token = await getAccessToken().catch(() => null)
-  if (!token) return { error: 'auth' }
+  if (!token) return { error: 'Connexion requise.' }
   try {
-    const r = await fetch(`${url}/rest/v1/donors`, {
-      method: 'POST',
-      headers: { ..._hdr(token), 'Content-Type': 'application/json', Prefer: 'return=representation' },
-      body: JSON.stringify([{ name: String(name).slice(0, 40), amount: Number(amount) || 0, message: message ? String(message).slice(0, 200) : null }]),
+    const r = await fetch('/api/cagnotte-admin', {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
     })
-    if (!r.ok) return { error: `http_${r.status}` }
-    const rows = await r.json()
-    return { data: Array.isArray(rows) ? rows[0] : null }
-  } catch (e) { return { error: e?.message || 'fail' } }
+    const j = await r.json().catch(() => ({}))
+    if (!r.ok) return { error: j.error || `Erreur ${r.status}` }
+    if (method !== 'GET') notifyCagnotteChanged()
+    return { data: j }
+  } catch (e) { return { error: e?.message || 'Réseau indisponible.' } }
 }
 
-// Met à jour l'objectif / titre de la cagnotte (staff).
-export async function updateCagnotte(patch) {
-  if (!url || !key) return { error: 'config' }
-  const token = await getAccessToken().catch(() => null)
-  if (!token) return { error: 'auth' }
-  try {
-    const r = await fetch(`${url}/rest/v1/cagnotte?id=eq.1`, {
-      method: 'PATCH',
-      headers: { ..._hdr(token), 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify(patch),
-    })
-    return r.ok ? { ok: true } : { error: `http_${r.status}` }
-  } catch (e) { return { error: e?.message || 'fail' } }
+// État complet pour le panel staff (origine Stripe/manuelle des dons, droit de remise à zéro).
+export function fetchCagnotteAdmin() {
+  return cagnotteAdminCall('GET')
 }
-export async function deleteDonor(id) {
-  if (!url || !key) return
-  const token = await getAccessToken().catch(() => null)
-  if (!token) return
-  try {
-    await fetch(`${url}/rest/v1/donors?id=eq.${encodeURIComponent(id)}`, {
-      method: 'DELETE', headers: { apikey: key, Authorization: `Bearer ${token}`, Prefer: 'return=minimal' },
-    })
-  } catch {}
+export function addDonor(name, amount, message) {
+  return cagnotteAdminCall('POST', { action: 'add', name, amount, message })
+}
+// Met à jour l'objectif / le titre / le sous-titre de la cagnotte (staff).
+export function updateCagnotte(patch) {
+  return cagnotteAdminCall('POST', { action: 'config', ...patch })
+}
+export function deleteDonor(id) {
+  return cagnotteAdminCall('POST', { action: 'delete', id })
+}
+// Remise à zéro (admins) : retire tous les dons ; la réponse contient les dons retirés.
+export function resetCagnotte() {
+  return cagnotteAdminCall('POST', { action: 'reset' })
 }
 
 export async function fetchMemberProfile(discordId) {

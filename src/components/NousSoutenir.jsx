@@ -1,15 +1,15 @@
 ﻿import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useSoundEffect } from '../hooks/useSoundEffect.js'
-
-const LEETCHI_URL = 'https://www.leetchi.com/fr/c/brams-score-by-freydiss-1073815?utm_source=copylink&utm_medium=social_sharing'
 
 const SUPPORTS = [
   {
     icon: '💛',
-    title: 'Cagnotte Leetchi',
-    desc: 'Participe à la cagnotte officielle du Brams Score. Chaque contribution aide à couvrir les frais d\'hébergement et de développement du bot.',
-    cta: 'Contribuer sur Leetchi',
-    href: LEETCHI_URL,
+    title: 'Cagnotte Brams',
+    desc: 'Participe à la cagnotte officielle de la Brams Community, directement sur le site. Chaque contribution aide à couvrir l\'hébergement, les events et le développement.',
+    cta: 'Contribuer',
+    href: '/soutenir',   // même cagnotte que la page Soutenir et le panel staff
+    internal: true,
     color: '#f9a825',
     badge: '💰 Cagnotte',
   },
@@ -54,6 +54,7 @@ const SUPPORTS = [
 export default function NousSoutenir() {
   const [hovered, setHovered] = useState(null)
   const { play } = useSoundEffect()
+  const navigate = useNavigate()
 
   return (
     <section id="soutenir" style={{ padding: '110px 0', position: 'relative', overflow: 'hidden' }}>
@@ -74,11 +75,11 @@ export default function NousSoutenir() {
             <a
               key={i}
               href={s.href}
-              target="_blank"
-              rel="noopener noreferrer"
+              target={s.internal ? undefined : '_blank'}
+              rel={s.internal ? undefined : 'noopener noreferrer'}
               onMouseEnter={() => { setHovered(i); play('hover') }}
               onMouseLeave={() => setHovered(null)}
-              onClick={() => play('click')}
+              onClick={(e) => { play('click'); if (s.internal) { e.preventDefault(); navigate(s.href) } }}
               style={{
                 display: 'flex', flexDirection: 'column', gap: 12,
                 background: hovered === i ? `${s.color}12` : 'var(--card)',

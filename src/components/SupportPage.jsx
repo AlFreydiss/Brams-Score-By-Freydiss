@@ -2,7 +2,7 @@
 // dark/or One Piece). Objectif + feed des soutiens + formulaire de don Stripe
 // (paiement réel, montant libre). Le don alimente la cagnotte automatiquement.
 import { useState, useEffect } from 'react'
-import { fetchCagnotte } from '../lib/supabase.js'
+import { useCagnotteLive } from '../hooks/useCagnotteLive.js'
 import { createDonateCheckout, completeDonate } from '../lib/berryShop.js'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import BerriesCanvas from './ui/BerriesCanvas.jsx'
@@ -44,7 +44,6 @@ function timeAgo(iso) {
 
 export default function SupportPage() {
   const { displayName } = useAuth()
-  const [data, setData] = useState(null)
   const [amount, setAmount] = useState(5)
   const [custom, setCustom] = useState('')
   const [name, setName] = useState('')
@@ -54,18 +53,10 @@ export default function SupportPage() {
   const [thanks, setThanks] = useState(false)
   const [ripples, setRipples] = useState([])
 
-  const load = () => fetchCagnotte({ withAvatars: true }).then(setData)
-  // Actualisation EN LIVE : recharge la cagnotte + les soutiens toutes les 12s
-  // (tant que l'onglet est visible) et au retour de focus → un nouveau don
-  // apparaît tout seul, sans recharger la page.
-  useEffect(() => {
-    load()
-    const tick = () => { if (!document.hidden) load() }
-    const id = setInterval(tick, 12000)
-    window.addEventListener('focus', tick)
-    document.addEventListener('visibilitychange', tick)
-    return () => { clearInterval(id); window.removeEventListener('focus', tick); document.removeEventListener('visibilitychange', tick) }
-  }, [])
+  // Actualisation EN LIVE (hook partagé avec l'accueil et le panel staff) : toutes
+  // les 12s tant que l'onglet est visible, au retour de focus et dès qu'un membre du
+  // staff modifie la cagnotte → un nouveau don ou une remise à zéro apparaît seul.
+  const { data, reload: load } = useCagnotteLive({ withAvatars: true })
   useEffect(() => { if (displayName && !name) setName(displayName) }, [displayName]) // pré-rempli
 
   // Retour de paiement
@@ -100,7 +91,7 @@ export default function SupportPage() {
     donate()
   }
 
-  const goal = data?.goal || 200, total = data?.total || 0
+  const goal = data?.goal || 0, total = data?.total || 0
   const donors = data?.donors || []
   const topDonors = [...donors].sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0)).slice(0, 3)
   const pct = goal > 0 ? Math.min(100, Math.round((total / goal) * 100)) : 0
@@ -133,7 +124,7 @@ export default function SupportPage() {
             <span style={{ fontSize: 34, fontWeight: 900, color: GOLD, fontFamily: "'Cinzel', serif", fontVariantNumeric: 'tabular-nums', filter: 'drop-shadow(0 0 18px rgba(245,181,10,.35))' }}>
               {animatedTotal.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €
             </span>
-            <span style={{ fontSize: 13, color: 'rgba(205,189,151,0.6)' }}>objectif {euro(goal)}</span>
+            <span style={{ fontSize: 13, color: 'rgba(205,189,151,0.6)' }}>objectif {data ? euro(goal) : '…'}</span>
           </div>
           {/* Barre ÉPIQUE : remplissage animé + shimmer doré + reflet blanc qui glisse */}
           <div style={{ position: 'relative', height: 16, borderRadius: 99, background: 'rgba(255,255,255,0.06)', overflow: 'hidden', border: '1px solid rgba(255,255,255,0.06)' }}>

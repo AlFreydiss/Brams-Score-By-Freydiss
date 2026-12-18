@@ -7,6 +7,7 @@ import { listPostReports, resolvePostReport } from '../lib/feed.js'
 import { getAccessToken } from '../lib/supabaseRest.js'
 import StaffSettings from './StaffSettings.jsx'
 import AnalyticsTab from './staff/AnalyticsTab.jsx'
+import CagnotteTab from './staff/CagnotteTab.jsx'
 
 // ── Tokens (mêmes que StaffSettings — dark premium sobre) ───────────────────
 const C = {
@@ -112,6 +113,7 @@ function Kpi({ label, value, sub, subColor }) {
 // ── Sidebar ────────────────────────────────────────────────────────────────
 const NAV = [
   { id: 'overview', label: "Vue d'ensemble" }, { id: 'revenus', label: 'Revenus' },
+  { id: 'cagnotte', label: 'Cagnotte' },
   { id: 'analytics', label: 'Analytics' },
   { id: 'reports', label: 'Signalements' }, { id: 'members', label: 'Membres' },
   { id: 'bot', label: 'Brams Score' }, { id: 'settings', label: 'Paramètres' },
@@ -387,6 +389,7 @@ export default function StaffPanel() {
           <div key={active} style={{ animation: 'fadeIn .3s ease both' }}>
             {active === 'overview' && <Overview revenue={revenue} revErr={revErr} reportCount={reportCount} />}
             {active === 'revenus' && <RevenusView revenue={revenue} revErr={revErr} />}
+            {active === 'cagnotte' && <CagnotteTab />}
             {active === 'analytics' && <AnalyticsTab />}
             {active === 'reports' && <ReportsView onResolved={loadReportCount} />}
             {active === 'members' && <PlaceholderView label="Membres" />}

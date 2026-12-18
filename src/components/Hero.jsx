@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import UnifiedSidebar from './UnifiedSidebar.jsx'
 import { useMobile, useNarrow } from '../hooks/useMediaQuery.js'
-import { fetchStats, fetchDonors, addDonor, deleteDonor } from '../lib/supabase.js'
+import { fetchStats, addDonor, deleteDonor } from '../lib/supabase.js'
+import { useCagnotteLive } from '../hooks/useCagnotteLive.js'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { isStaff } from '../lib/roles.js'
 import CagnotteSection from './CagnotteSection.jsx'
@@ -158,42 +159,38 @@ function HeroFeatureCard({ icon, title, desc, accent = 'rgba(191,164,106' }) {
   )
 }
 
-// ── Top soutiens de la cagnotte Leetchi (liste éditable à la main) ────────────
-const TOP_DONORS = [
-  { name: 'Nour', amount: 10 },
-  { name: 'Hakuji', amount: 10 },
-  { name: 'Ayoub', amount: 7 },
-  { name: 'Lamar', amount: 1 },
-]
-const LEETCHI_URL = 'https://www.leetchi.com/fr/c/brams-score-by-freydiss-1073815?utm_source=copylink&utm_medium=social_sharing'
 const DISCORD_URL = 'https://discord.gg/4FgezPpnGU'
 
+// ── Top soutiens : même cagnotte live que /soutenir et le panel staff ─────────
 function DonorsMarquee() {
   const { discordId, userId } = useAuth()
   const staff = isStaff(discordId, userId)
-  const [donors, setDonors] = useState(null)   // null = chargement ; sinon liste live
+  const { data } = useCagnotteLive()
+  const donors = data?.donors ?? null           // null = chargement (rien d'affiché)
   const [name, setName] = useState('')
   const [amount, setAmount] = useState('')
   const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
   const [editOpen, setEditOpen] = useState(false)  // gestion staff cachée derrière l'engrenage
 
-  const load = () => fetchDonors().then(d => setDonors(d))
-  useEffect(() => { load() }, [])
-
-  // Liste affichée : table live si dispo, sinon repli sur la liste codée (résilience).
-  const list = (donors && donors.length) ? donors : (donors === null ? TOP_DONORS : [])
+  const list = donors || []
   const loop = list.length ? [...list, ...list, ...list] : []
 
+  // Les écritures passent par l'API staff ; la liste se recharge seule (cagnotteSync).
   const add = async () => {
     const n = name.trim()
     if (!n || busy) return
-    setBusy(true)
-    await addDonor(n, parseFloat(String(amount).replace(',', '.')) || 0)
-    setName(''); setAmount('')
-    await load()
+    setBusy(true); setErr(null)
+    const r = await addDonor(n, amount)
     setBusy(false)
+    if (r?.error) { setErr(r.error); return }
+    setName(''); setAmount('')
   }
-  const remove = async (id) => { await deleteDonor(id); load() }
+  const remove = async (id) => {
+    setErr(null)
+    const r = await deleteDonor(id)
+    if (r?.error) setErr(r.error)
+  }
 
   return (
     <div style={{ maxWidth: 500, marginTop: 24 }}>
@@ -238,6 +235,7 @@ function DonorsMarquee() {
               onKeyDown={e => e.key === 'Enter' && add()} />
             <button onClick={add} disabled={busy} style={{ padding: '8px 14px', borderRadius: 9, border: 'none', cursor: 'pointer', background: 'linear-gradient(180deg,#e8c878,#c49a4a)', color: '#1a1206', fontWeight: 800, fontSize: 13, fontFamily: 'inherit', opacity: busy ? 0.6 : 1 }}>{busy ? '…' : '+ Soutien'}</button>
           </div>
+          {err && <div style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: '#e0907f' }}>{err}</div>}
           {donors && donors.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 7 }}>
               {donors.map(d => (

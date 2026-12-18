@@ -65,6 +65,10 @@
       "destination": "/api/bot-tools?tool=stripe-revenue"
     },
     {
+      "source": "/api/cagnotte-admin",
+      "destination": "/api/bot-tools?tool=cagnotte-admin"
+    },
+    {
       "source": "/api/subtitles/onepiece",
       "destination": "/api/subtitles?kind=onepiece"
     },

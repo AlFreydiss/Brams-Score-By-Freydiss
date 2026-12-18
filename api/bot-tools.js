@@ -8,12 +8,15 @@
 //   ?tool=stripe-checkout        (POST, auth — crée une session Checkout)
 //   ?tool=stripe-complete        (POST, auth — finalise un retour Checkout)
 //   ?tool=stripe-webhook         (POST, Stripe — débloque après paiement)
+//   ?tool=cagnotte-admin         (GET/POST, staff — gestion de la cagnotte)
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { GoogleGenerativeAI } from '@google/generative-ai'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { OPENING_BACKGROUNDS } from '../src/data/opening-backgrounds.js'
-import { isStaff } from '../src/lib/roles.js'
+import { isStaff, STAFF_SUPABASE_UUIDS } from '../src/lib/roles.js'
+import { resolveDiscordId } from '../server/_staff.js'
+import { normalizeDonorInput, normalizeConfigPatch, summarizeDonors } from '../src/lib/cagnotteRules.js'
 import { tryGroqModels, groqParams } from '../src/lib/groqModels.js'
 import { openingBgPriceCents } from '../src/lib/openingBgPricing.js'
 import { generateMoves as damesLegal, applyMove as damesApply, gameStatus as damesStatus, opp as damesOpp, rulesFromVariante as damesRules, P as DAMES_P, M as DAMES_M } from '../src/features/dames/engine/draughts-engine.js'
@@ -1315,7 +1318,9 @@ async function stripeRevenue(req, res) {
   setStripeCors(res)
   if (req.method === 'OPTIONS') return res.status(204).end()
   try {
-    const { discordId } = await getAuthedSupabaseUser(req)
+    // Identité Discord lue dans identities (jamais user_metadata, modifiable par l'utilisateur).
+    const { user } = await getAuthedSupabaseUser(req)
+    const discordId = resolveDiscordId(user)
     if (!REVENUE_ADMINS.includes(String(discordId))) return res.status(403).json({ error: 'Réservé aux admins.' })
     const [balance, charges, payouts] = await Promise.all([
       stripeApi('/v1/balance'),
@@ -1607,6 +1612,69 @@ async function damesResign(req, res) {
   } catch (e) { return res.status(e.status || 500).json({ error: e?.message || 'Erreur' }) }
 }
 
+// ── Cagnotte (staff) ─────────────────────────────────────────────────────────
+// Source unique des écritures de la cagnotte (panel staff + éditions sur le site).
+//   GET            → état complet : config + dons (origine Stripe ou manuelle) + total
+//   POST {action}  → 'add' | 'delete' | 'config' (staff) ; 'reset' (admins revenus)
+// Écrit avec la clé service (indépendant du RLS). Le staff est vérifié par l'identité
+// Discord du JWT (identities, jamais user_metadata qui est modifiable par l'utilisateur).
+async function cagnotteState() {
+  const [cfgRows, rows] = await Promise.all([
+    supabaseRest('cagnotte?id=eq.1&select=goal,title,subtitle&limit=1'),
+    supabaseRest('donors?select=id,name,amount,message,created_at,stripe_session&order=created_at.desc'),
+  ])
+  const cfg = (Array.isArray(cfgRows) && cfgRows[0]) || {}
+  const donors = (Array.isArray(rows) ? rows : []).map(({ stripe_session, ...d }) => ({ ...d, stripe: Boolean(stripe_session) }))
+  return { goal: Number(cfg.goal) || 0, title: cfg.title || 'Cagnotte Brams', subtitle: cfg.subtitle || '', donors, ...summarizeDonors(donors) }
+}
+
+async function cagnotteAdmin(req, res) {
+  res.setHeader('Cache-Control', 'no-store')
+  try {
+    const token = getBearerToken(req)
+    if (!token) return res.status(401).json({ error: 'Connexion requise.' })
+    const anon = SUPABASE_ANON_ENV()
+    if (!anon) return res.status(500).json({ error: 'Configuration Supabase manquante.' })
+    const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, { headers: { apikey: anon, Authorization: `Bearer ${token}` } })
+    if (!r.ok) return res.status(401).json({ error: 'Session expirée, reconnecte-toi.' })
+    const user = await r.json()
+    const discordId = resolveDiscordId(user)
+    if (!isStaff(discordId, user?.id)) return res.status(403).json({ error: 'Réservé au staff.' })
+    const canReset = REVENUE_ADMINS.includes(String(discordId)) || STAFF_SUPABASE_UUIDS.includes(String(user?.id))
+
+    if (req.method === 'GET') return res.status(200).json({ ...(await cagnotteState()), canReset })
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Méthode non autorisée.' })
+
+    const body = readJsonBody(req)
+    const action = String(body.action || '')
+    if (action === 'add') {
+      const { value, error } = normalizeDonorInput(body)
+      if (error) return res.status(400).json({ error })
+      await supabaseRest('donors', { method: 'POST', prefer: 'return=minimal', body: [value] })
+    } else if (action === 'delete') {
+      const id = Number(body.id)
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Don introuvable.' })
+      const gone = await supabaseRest(`donors?id=eq.${id}`, { method: 'DELETE', prefer: 'return=representation' })
+      if (!Array.isArray(gone) || !gone.length) return res.status(404).json({ error: 'Ce don a déjà été retiré.' })
+    } else if (action === 'config') {
+      const { value, error } = normalizeConfigPatch(body)
+      if (error) return res.status(400).json({ error })
+      const saved = await supabaseRest('cagnotte?id=eq.1', { method: 'PATCH', prefer: 'return=representation', body: value })
+      if (!Array.isArray(saved) || !saved.length) return res.status(404).json({ error: 'Réglages de la cagnotte introuvables.' })
+    } else if (action === 'reset') {
+      if (!canReset) return res.status(403).json({ error: 'Remise à zéro réservée aux admins (Al Freydiss, Brams, Berat).' })
+      const removed = await supabaseRest('donors?id=gt.0', { method: 'DELETE', prefer: 'return=representation' })
+      const list = Array.isArray(removed) ? removed : []
+      return res.status(200).json({ ...(await cagnotteState()), canReset, removed: list, removedSummary: summarizeDonors(list) })
+    } else {
+      return res.status(400).json({ error: 'Action inconnue.' })
+    }
+    return res.status(200).json({ ...(await cagnotteState()), canReset })
+  } catch (e) {
+    return res.status(e.status || 500).json({ error: e?.message || 'Erreur cagnotte.' })
+  }
+}
+
 export default async function handler(req, res) {
   const tool = String(req.query.tool || '')
   if (tool === 'dames-move')   return damesMove(req, res)
@@ -1628,5 +1696,6 @@ export default async function handler(req, res) {
   if (tool === 'stripe-donate-complete') return stripeDonateComplete(req, res)
   if (tool === 'stripe-berries')        return stripeBerries(req, res)
   if (tool === 'stripe-revenue')        return stripeRevenue(req, res)
+  if (tool === 'cagnotte-admin')        return cagnotteAdmin(req, res)
   return res.status(404).json({ error: 'Unknown bot tool' })
 }
